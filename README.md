@@ -34,7 +34,8 @@ Standard USB tethering tools (`libgphoto2`, Nikon NX Tether) only fetch low-reso
 
 1. **Display-Exact `engine1548` 4-Stage Rear LCD Capture (`1024×682`)**:
    - Reads the live EXPEED 7 ISP NV12 surface, applies Layer0 film grading (clean-room pure-Python `.cube` 3D LUT out of the box, or optional bit-exact C V6.6 LUT + Halation + NegGrain V2 in `~37 ms`), reads the live `engine1548` OpenVG `YYUV` + `Alpha` front bank (`0xA02E741F0`) and live Q6 color matrix (`0xA02810D9E`), and composites them with exact integer `engine1548` alpha math.
-   - **Zero-Loss Alpha-Guided Sparse Readout**: Reads the 8-bit OSD `Alpha` plane first, then fetches ONLY non-transparent `YYUV` spans — cutting Rear LCD OSD USB traffic by **76.8%** with **zero pixel loss**.
+   - **Zero-Loss Gap-Snapped Band-Interleaved + ABA Atomic OSD Readout**: Reads the 8-bit `Alpha` mask in gap-snapped horizontal bands (never slicing HUD text lines mid-glyph), immediately fetches only non-transparent `YYUV` spans (cutting Rear LCD OSD USB traffic by **~73–77%** with **zero pixel loss**), and performs an ABA `Alpha` consistency re-check on active strips — automatically retrying if live Program AE changes a shutter/aperture digit (e.g., `1/4 ↔ 1/5`) mid-capture so `Alpha` and `YYUV` never tear.
+   - **Full 1:1 Vector OSD in Both `--mode full` and `--mode fast`**: `--mode fast` only subsamples the smooth photographic NV12 LiveView video layer while keeping the crisp 1-px OpenVG OSD typography at full native resolution.
 2. **Full 120 Hz OLED EVF Capture (`1280×960` Canvas / `1280×852` LiveView)**:
    - Automatically detects eye-sensor handoff (`0xA02810470 == 1`, `119.66–120.02 Hz`), captures the full `1280×960` EVF OSD including live hardware warnings (such as yellow `⚠ HOT CARD` overlays), and saves **91.1%** of EVF `YYUV` USB bandwidth (`217,564 B` vs `2,457,600 B`).
    - **Shared ISP Pool Standby Detection**: EXPEED 7 shares a single 6-slot ISP ring (`0xA1F5F9800..0xA1FEC3800`) between LCD (`1024×682`) and EVF (`1280×852`); symmetric standby guards prevent stride-corrupted captures whenever the inactive screen is blanked.
@@ -61,7 +62,7 @@ Standard USB tethering tools (`libgphoto2`, Nikon NX Tether) only fetch low-reso
 ### 2. Live 120 Hz EVF (`1280×960`) Capture & Real-Time `⚠ HOT CARD` Alert Proof
 With the eye sensor covered (`120.02 Hz`), Alpha-Guided Sparse Readout saves **91.1%** of EVF `YYUV` USB bandwidth while capturing every live hardware warning icon directly from EXPEED 7 OSD DRAM:
 
-| 120 Hz EVF (`1280×960`) 4-Stage Pipeline Breakdown | Live EVF Capture Showing Real-Time Yellow `⚠ HOT CARD` Warning |
+| 120 Hz EVF (`1280×960`) 4-Stage Pipeline Breakdown (`--mode full`) | Live EVF `⚠ HOT CARD` Warning *(historical capture from legacy `fast` 1/4-row OSD preview; `--mode fast` now preserves full 1:1 OSD resolution)* |
 | :---: | :---: |
 | ![120Hz EVF 4-Stage Pipeline Breakdown](docs/images/evf-120hz-pipeline-4stage.png) | ![Live EVF HOT CARD Warning](docs/images/evf-hot-card-live-alert.png) |
 

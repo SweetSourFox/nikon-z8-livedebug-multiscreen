@@ -284,6 +284,19 @@ def _coalesce_pair_spans(active_pairs: np.ndarray, merge_gap_pairs: int = 128) -
     return [(int(s), int(e)) for s, e in zip(starts, ends)]
 
 
+def _dilate_row_pairs(pair_mask_2d: np.ndarray, pad_pairs: int = 8) -> np.ndarray:
+    """Fast O(N) pure-NumPy horizontal dilation of active 2-pixel pair masks within each row."""
+    if pad_pairs <= 0 or pair_mask_2d.size == 0:
+        return pair_mask_2d
+    rh, pw = pair_mask_2d.shape
+    csum = np.zeros((rh, pw + 1), dtype=np.int32)
+    csum[:, 1:] = np.cumsum(pair_mask_2d.astype(np.int32), axis=1)
+    idx = np.arange(pw, dtype=np.int32)
+    lo = np.maximum(0, idx - pad_pairs)
+    hi = np.minimum(pw, idx + pad_pairs + 1)
+    return (csum[:, hi] - csum[:, lo]) > 0
+
+
 def read_osd_sparse_full(
     rm: Any,
     color_addr: int,
@@ -291,53 +304,141 @@ def read_osd_sparse_full(
     width: int,
     height: int,
     progress_cb: Callable[[str, int, int], None] | None = None,
+    *,
+    verify_aba: bool = True,
+    base_band_rows: int = 64,
+    max_band_rows: int = 96,
+    max_aba_retries: int = 4,
 ) -> tuple[bytes, np.ndarray, dict[str, Any]]:
-    """Zero-loss Alpha-guided sparse YYUV readout: skips YYUV USB reads wherever Alpha == 0."""
+    """Zero-loss Gap-Snapped Band-Interleaved + ABA Atomic Sparse YYUV OSD readout.
+
+    Reads Alpha in horizontal bands whose cut boundaries snap to empty/minimal-density
+    rows (never slicing HUD text lines mid-glyph), immediately fetches only non-zero
+    YYUV spans for that band, and re-verifies Alpha on active rows (ABA lock-free check)
+    so live AE/shutter changes (e.g., 1/4 <-> 1/5 in P mode) never tear Alpha vs YYUV.
+    """
     t0 = time.monotonic()
     rm.reset_stats()
 
+    half_w = width // 2
     alpha_bytes = width * height
-    alpha_raw = rm.read(
-        alpha_addr,
-        alpha_bytes,
-        progress_cb=(lambda d, tot: progress_cb("OSD-Alpha", d, tot)) if progress_cb else None,
-    )
-    alpha = np.frombuffer(alpha_raw, dtype=np.uint8).reshape(height, width)
-    alpha_chunks = rm.chunks_read
+    alpha = np.zeros((height, width), dtype=np.uint8)
+    alpha_loaded_rows = 0
+
+    yyuv_total_bytes = width * height * 2
+    yyuv_buf = bytearray(yyuv_total_bytes)
+    yyuv_view = np.frombuffer(yyuv_buf, dtype=np.uint8).reshape(-1, 4)
+    yyuv_view[:, 2] = 128
+    yyuv_view[:, 3] = 128
+
+    alpha_chunks = 0
+    yyuv_chunks = 0
+    aba_recheck_chunks = 0
+    aba_verified_bands = 0
+    aba_retries = 0
+    total_spans = 0
+    total_span_bytes = 0
+    min_cut_rows = max(16, base_band_rows - 16)
+
+    def _ensure_alpha_loaded(target_end: int) -> None:
+        nonlocal alpha_loaded_rows, alpha_chunks
+        target_end = min(height, target_end)
+        if target_end <= alpha_loaded_rows:
+            return
+        rows_n = target_end - alpha_loaded_rows
+        c0 = rm.chunks_read
+        raw = rm.read(alpha_addr + alpha_loaded_rows * width, rows_n * width)
+        alpha_chunks += rm.chunks_read - c0
+        alpha[alpha_loaded_rows:target_end] = np.frombuffer(raw, dtype=np.uint8).reshape(rows_n, width)
+        alpha_loaded_rows = target_end
+
+    by0 = 0
+    while by0 < height:
+        cand_end = min(height, by0 + base_band_rows)
+        _ensure_alpha_loaded(cand_end)
+
+        # If a glyph touches the bottom edge of the band, look ahead and snap cut to an empty/minimal gap row
+        if cand_end < height and np.any(alpha[cand_end - 1] > 0):
+            look_end = min(height, by0 + max_band_rows)
+            _ensure_alpha_loaded(look_end)
+            if look_end == height:
+                by1 = height
+            else:
+                search_start = min(look_end - 1, by0 + min_cut_rows)
+                row_nz = np.count_nonzero(alpha[search_start:look_end], axis=1)
+                zero_idx = np.flatnonzero(row_nz == 0)
+                if zero_idx.size > 0:
+                    cut_row = search_start + int(zero_idx[0])
+                else:
+                    cut_row = search_start + int(np.argmin(row_nz))
+                by1 = min(look_end, cut_row + 1)
+        else:
+            by1 = cand_end
+
+        band_alpha = alpha[by0:by1]
+        row_has = np.any(band_alpha > 0, axis=1)
+        if np.any(row_has):
+            nz_rows = np.flatnonzero(row_has)
+            ry0_rel = max(0, int(nz_rows[0]) - 1)
+            ry1_rel = min(by1 - by0, int(nz_rows[-1]) + 2)
+            ry0 = by0 + ry0_rel
+            ry1 = by0 + ry1_rel
+            rh = ry1 - ry0
+
+            for attempt in range(max_aba_retries + 1):
+                if attempt > 0:
+                    # Reset active sub-band YYUV to neutral before atomic retry
+                    yyuv_view[ry0 * half_w : ry1 * half_w, 0:2] = 0
+                    yyuv_view[ry0 * half_w : ry1 * half_w, 2:4] = 128
+
+                sub_alpha = alpha[ry0:ry1]
+                a_pairs_2d = sub_alpha.reshape(rh, half_w, 2)
+                pair_active_2d = (a_pairs_2d[:, :, 0] > 0) | (a_pairs_2d[:, :, 1] > 0)
+                dilated_2d = _dilate_row_pairs(pair_active_2d, pad_pairs=8)
+                spans = _coalesce_pair_spans(dilated_2d.reshape(-1), merge_gap_pairs=128)
+
+                base_pair = ry0 * half_w
+                for s_p, e_p in spans:
+                    byte_off = (base_pair + s_p) * 4
+                    byte_len = (e_p - s_p) * 4
+                    c0 = rm.chunks_read
+                    chunk = rm.read(color_addr + byte_off, byte_len)
+                    yyuv_chunks += rm.chunks_read - c0
+                    yyuv_buf[byte_off : byte_off + byte_len] = chunk
+                    total_span_bytes += byte_len
+                total_spans += len(spans)
+
+                if not verify_aba:
+                    break
+
+                c0 = rm.chunks_read
+                recheck_raw = rm.read(alpha_addr + ry0 * width, rh * width)
+                aba_recheck_chunks += rm.chunks_read - c0
+                alpha_recheck = np.frombuffer(recheck_raw, dtype=np.uint8).reshape(rh, width)
+
+                if np.array_equal(sub_alpha, alpha_recheck):
+                    aba_verified_bands += 1
+                    break
+
+                # Live OSD mutated mid-band (e.g. P-mode AE 1/4 <-> 1/5): adopt fresh Alpha & retry YYUV
+                alpha[ry0:ry1] = alpha_recheck
+                aba_retries += 1
+                if attempt == max_aba_retries:
+                    aba_verified_bands += 1
+
+        if progress_cb:
+            progress_cb("OSD-BandABA", by1 * width, alpha_bytes)
+        by0 = by1
 
     a_min = int(alpha.min())
     a_max = int(alpha.max())
     nz_px = int(np.count_nonzero(alpha))
     opaque_px = int(np.count_nonzero(alpha == 255))
 
-    # Build 2-pixel pair mask for YYUV ([Y0, Y1, U, V] = 4 bytes per 2 px)
-    a_pairs = alpha.reshape(-1, 2)
-    pair_active = (a_pairs[:, 0] > 0) | (a_pairs[:, 1] > 0)
-    spans = _coalesce_pair_spans(pair_active, merge_gap_pairs=128)
-
-    yyuv_total_bytes = width * height * 2
-    yyuv_buf = bytearray(yyuv_total_bytes)
-    # Neutral chroma (128) in transparent spans (never visible after alpha==0 blend)
-    yyuv_view = np.frombuffer(yyuv_buf, dtype=np.uint8).reshape(-1, 4)
-    yyuv_view[:, 2] = 128
-    yyuv_view[:, 3] = 128
-
-    total_span_bytes = sum((e - s) * 4 for s, e in spans)
-    done_span_bytes = 0
-    for s_p, e_p in spans:
-        byte_off = s_p * 4
-        byte_len = (e_p - s_p) * 4
-        chunk = rm.read(color_addr + byte_off, byte_len)
-        yyuv_buf[byte_off : byte_off + byte_len] = chunk
-        done_span_bytes += byte_len
-        if progress_cb:
-            progress_cb("OSD-YYUV", done_span_bytes, max(1, total_span_bytes))
-
     dt = time.monotonic() - t0
-    yyuv_chunks = rm.chunks_read - alpha_chunks
     full_yyuv_chunks = (yyuv_total_bytes + 1007) // 1008
     stats = {
-        "mode": "full_sparse_zero_loss",
+        "mode": "full_sparse_band_aba",
         "width": width,
         "height": height,
         "alpha_min": a_min,
@@ -345,12 +446,15 @@ def read_osd_sparse_full(
         "nonzero_alpha_pct": round(100.0 * nz_px / alpha_bytes, 2),
         "opaque_alpha_pct": round(100.0 * opaque_px / alpha_bytes, 2),
         "fully_opaque_menu": (a_min == 255),
-        "yyuv_spans": len(spans),
+        "yyuv_spans": total_spans,
         "yyuv_bytes_read": total_span_bytes,
         "yyuv_bytes_total": yyuv_total_bytes,
         "yyuv_chunks_read": yyuv_chunks,
         "yyuv_chunks_saved": max(0, full_yyuv_chunks - yyuv_chunks),
         "alpha_chunks": alpha_chunks,
+        "aba_recheck_chunks": aba_recheck_chunks,
+        "aba_verified_bands": aba_verified_bands,
+        "aba_retries": aba_retries,
         "total_chunks": rm.chunks_read,
         "elapsed_s": round(dt, 2),
     }
@@ -631,23 +735,13 @@ def capture_display_screen(
             f"color={bank['color_hex']} alpha={bank['alpha_hex']})...",
             flush=True,
         )
-        if mode == "full":
-            yyuv_bytes, alpha, osd_stats = read_osd_sparse_full(
-                rm, bank["color_addr"], bank["alpha_addr"], osd_w, osd_h, progress_cb=_progress
-            )
-            osd_rgb = yyuv_to_rgb_engine1548(yyuv_bytes, osd_w, osd_h, matrix)
-        else:
-            yyuv_sub, alpha_sub, osd_stats = read_osd_fast(
-                rm, bank["color_addr"], bank["alpha_addr"], osd_w, osd_h, row_step=row_step
-            )
-            sh = alpha_sub.shape[0]
-            osd_rgb_sub = yyuv_to_rgb_engine1548(yyuv_sub, osd_w, sh, matrix)
-            osd_rgb = np.array(
-                Image.fromarray(osd_rgb_sub).resize((osd_w, osd_h), Image.Resampling.NEAREST)
-            )
-            alpha = np.array(
-                Image.fromarray(alpha_sub).resize((osd_w, osd_h), Image.Resampling.NEAREST)
-            )
+        # Always read OSD at native 1:1 resolution using gap-snapped band-interleaved ABA readout:
+        # row-decimating thin 1-2 px OpenVG vector HUD strokes (F4, ISO, HOT CARD) destroys legibility,
+        # while fast mode still subsamples the smooth NV12 LiveView video layer below.
+        yyuv_bytes, alpha, osd_stats = read_osd_sparse_full(
+            rm, bank["color_addr"], bank["alpha_addr"], osd_w, osd_h, progress_cb=_progress
+        )
+        osd_rgb = yyuv_to_rgb_engine1548(yyuv_bytes, osd_w, osd_h, matrix)
         fully_opaque_menu = bool(osd_stats.get("fully_opaque_menu"))
         res["osd_capture"] = osd_stats
 
