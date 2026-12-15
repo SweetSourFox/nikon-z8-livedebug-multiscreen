@@ -71,11 +71,11 @@ def _has_linux_nikon_usb() -> bool:
         return False
 
 
-def open_native_transport(profile: str = "auto"):
+def open_native_transport(profile: str = "auto", *, allow_control: bool = False, allow_delete: bool = False):
     check_profile(profile)
     if sys.platform == "win32":
         from ptp_wpd import WpdPtp
-        t = WpdPtp(profile=profile)
+        t = WpdPtp(profile=profile, allow_control=allow_control, allow_delete=allow_delete)
         t.transport_mode = "wpd-native"
         return t
     if sys.platform.startswith("linux") or sys.platform == "darwin":
@@ -91,13 +91,19 @@ def open_native_transport(profile: str = "auto"):
 
             usb.core.Device.is_kernel_driver_active = no_kernel_driver
         from ptp_usb import UsbPtp
-        t = UsbPtp(profile=profile)
+        t = UsbPtp(profile=profile, allow_control=allow_control, allow_delete=allow_delete)
         t.transport_mode = "usb-libusb"
         return t
     raise RuntimeError("Supported USB diagnostic hosts: Windows WPD, macOS/Linux PyUSB+libusb")
 
 
-def open_wpd_bridge(profile: str = "auto", win_python: str | None = None):
+def open_wpd_bridge(
+    profile: str = "auto",
+    win_python: str | None = None,
+    *,
+    allow_control: bool = False,
+    allow_delete: bool = False,
+):
     check_profile(profile)
     py_exe = win_python or _discover_windows_python()
     if not py_exe or not Path(py_exe).is_file():
@@ -108,40 +114,58 @@ def open_wpd_bridge(profile: str = "auto", win_python: str | None = None):
         )
     remote_py = _to_windows_path(HERE / "ptp_remote.py")
     from ptp_process import ProcessPtp
+    argv = [py_exe, "-u", remote_py, "--stdio", "--profile", profile]
+    if allow_control:
+        argv.append("--allow-control")
+    if allow_delete:
+        argv.append("--allow-delete")
     t = ProcessPtp(
-        [py_exe, "-u", remote_py, "--stdio", "--profile", profile],
-        timeout_seconds=30,
+        argv,
+        timeout_seconds=45,
         profile=profile,
+        allow_control=allow_control,
+        allow_delete=allow_delete,
     )
     t.transport_mode = "wsl-wpd-bridge"
     return t
 
 
-def open_transport(mode: str | None = None, profile: str | None = None, win_python: str | None = None):
+def open_transport(
+    mode: str | None = None,
+    profile: str | None = None,
+    win_python: str | None = None,
+    *,
+    allow_control: bool = False,
+    allow_delete: bool = False,
+):
     prof = check_profile(
         profile or os.environ.get("Z8_PTP_PROFILE", os.environ.get("FENESTRA_PTP_PROFILE", "auto"))
     )
     selected_mode = (mode or os.environ.get("Z8_PTP_TRANSPORT", "auto")).lower()
 
     if sys.platform == "win32":
-        return open_native_transport(prof)
+        return open_native_transport(prof, allow_control=allow_control, allow_delete=allow_delete)
 
     cfg = os.environ.get("FENESTRA_PTP_PROCESS_CONFIG")
     if cfg and selected_mode in ("auto", "process"):
         from ptp_process import ProcessPtp
-        t = ProcessPtp.from_config(cfg, profile=prof)
+        t = ProcessPtp.from_config(cfg, profile=prof, allow_control=allow_control, allow_delete=allow_delete)
         t.transport_mode = "process-config"
         return t
 
     if selected_mode == "usb":
-        return open_native_transport(prof)
+        return open_native_transport(prof, allow_control=allow_control, allow_delete=allow_delete)
     if selected_mode == "wpd-bridge":
-        return open_wpd_bridge(prof, win_python=win_python)
+        return open_wpd_bridge(
+            prof, win_python=win_python, allow_control=allow_control, allow_delete=allow_delete,
+        )
     if selected_mode == "auto":
         if sys.platform.startswith("linux") and _has_linux_nikon_usb():
-            return open_native_transport(prof)
+            return open_native_transport(prof, allow_control=allow_control, allow_delete=allow_delete)
         if sys.platform.startswith("linux") and Path("/mnt/c/Windows/System32/PortableDeviceApi.dll").exists():
-            return open_wpd_bridge(prof, win_python=win_python)
-        return open_native_transport(prof)
+            return open_wpd_bridge(
+                prof, win_python=win_python, allow_control=allow_control, allow_delete=allow_delete,
+            )
+        return open_native_transport(prof, allow_control=allow_control, allow_delete=allow_delete)
 
     raise ValueError(f"Unknown transport mode: {selected_mode!r} (expected auto|usb|wpd-bridge)")

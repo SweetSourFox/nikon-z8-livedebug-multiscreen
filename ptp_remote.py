@@ -16,12 +16,12 @@ if str(HERE) not in sys.path:
 
 from ptp_client import PtpError
 from ptp_pipe_protocol import (
-    OPEN, READ, WRITE, CLOSE, REPLY, PTP_ERROR, FATAL,
+    OPEN, READ, WRITE, CLOSE, COMMAND, REPLY, PTP_ERROR, FATAL,
     read_frame, write_frame, unpack_transfer,
 )
 
 
-def serve(incoming, outgoing, factory):
+def serve(incoming, outgoing, factory, *, allow_control=False, allow_delete=False):
     transport = None
     seq = 0
     try:
@@ -45,16 +45,21 @@ def serve(incoming, outgoing, factory):
                         version=transport.identity['version'],
                     )
                     result = json.dumps(identity, separators=(',', ':')).encode('utf-8')
-                elif kind in (READ, WRITE):
+                elif kind in (READ, WRITE, COMMAND):
                     if transport is None:
                         raise ValueError('PTP pipe session not open')
-                    opcode, params, payload, maximum = unpack_transfer(kind, data)
+                    opcode, params, payload, maximum = unpack_transfer(
+                        kind, data, allow_control=allow_control, allow_delete=allow_delete,
+                    )
                     if kind == READ:
                         result = transport.read(opcode, params, maximum)
                         if not isinstance(result, bytes) or len(result) > maximum:
                             raise ValueError('native PTP read exceeds request')
-                    else:
+                    elif kind == WRITE:
                         transport.write(opcode, params, payload)
+                        result = b''
+                    else:
+                        transport.command_nodata(opcode, params)
                         result = b''
                 elif kind == CLOSE:
                     if transport is None or data:
@@ -101,10 +106,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stdio', action='store_true', required=True)
     parser.add_argument('--profile', choices=('auto', *PROFILES), default='auto')
+    parser.add_argument('--allow-control', action='store_true', default=False)
+    parser.add_argument('--allow-delete', action='store_true', default=False)
     args = parser.parse_args()
 
     from ptp_transport import open_native_transport
-    return serve(real_stdin, real_stdout, lambda: open_native_transport(args.profile))
+    return serve(
+        real_stdin,
+        real_stdout,
+        lambda: open_native_transport(
+            args.profile, allow_control=args.allow_control, allow_delete=args.allow_delete,
+        ),
+        allow_control=args.allow_control,
+        allow_delete=args.allow_delete,
+    )
 
 
 if __name__ == '__main__':

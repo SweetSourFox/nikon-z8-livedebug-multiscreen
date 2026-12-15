@@ -1,16 +1,46 @@
-# Nikon Z8 LiveDebug Multi-Screen
+# Nikon Z8 LiveDebug Multi-Screen — Automated Build-Test & Blackbox Branch (`feat/automated-build-test`)
 
-**English** | [简体中文](README.zh-CN.md) · [Commercial Photography & Diagnostic Permission (`EXCEPTIONS.md`)](EXCEPTIONS.md) · [Third-Party Notices (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md) · [Companion Firmware (`fenestra-z8`)](https://github.com/SweetSourFox/fenestra-z8) · [Color Studio (`open-camera-color-studio`)](https://github.com/SweetSourFox/open-camera-color-studio)
+**English** | [简体中文](README.zh-CN.md) · [AI Agent Guide (`AGENTS.md`)](AGENTS.md) · [Agent Skill (`skills/z8-hil-autotest/SKILL.md`)](skills/z8-hil-autotest/SKILL.md) · [Commercial Photography & Diagnostic Permission (`EXCEPTIONS.md`)](EXCEPTIONS.md) · [Third-Party Notices (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md) · [Companion Firmware (`fenestra-z8`)](https://github.com/SweetSourFox/fenestra-z8) · [Color Studio (`open-camera-color-studio`)](https://github.com/SweetSourFox/open-camera-color-studio)
 
 [![License: CC BY-NC-SA 4.0 + EXCEPTIONS.md](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0_%2B_EXCEPTIONS.md-blue.svg)](LICENSE)
-[![Read-Only Verified](https://img.shields.io/badge/Camera_Access-100%25_Read--Only_(9%2F9_Self--Test)-brightgreen.svg)](#safety-contract-9-point-read-only-self-test)
-[![Physical Z8 Verified](https://img.shields.io/badge/Physical_Nikon_Z8-V6.6_0x567ed61_Live_Verified-orange.svg)](#three-screen-live-verification-physical-nikon-z8)
+[![Branch: feat/automated-build-test](https://img.shields.io/badge/Branch-feat%2Fautomated--build--test_(HIL_%2B_SAPP_%2B_25Hz_Blackbox)-blueviolet.svg)](#automated-hil-build-test-sapp--25-hz-blackbox-branch)
+[![Read-Only Core Preserved](https://img.shields.io/badge/main_Branch-100%25_Read--Only_(9%2F9_Self--Test)-brightgreen.svg)](#safety-contract-9-point-read-only-self-test)
+[![Physical Z8 Verified](https://img.shields.io/badge/Physical_Nikon_Z8-Live_HIL_%2B_3--Core_RTOS_Verified-orange.svg)](#three-screen-live-verification-physical-nikon-z8)
 [![Zero Driver Swap](https://img.shields.io/badge/USB--C_Host-Zero--Driver_WPD_%2B_WSL2_%2B_PyUSB-purple.svg)](#quick-start)
-[![Top-LCD EX 03.00](https://img.shields.io/badge/Top--LCD-EX_03.00_168x144_(3%2C024_B_SPI2)-teal.svg)](#top-control-panel-168144-hardware-forensics--digital-twin)
+
+> **Branch Scope Notice**:
+> - The **`main`** branch remains **100% strictly read-only** (`z8_livedebug.py` only, never mutating camera state).
+> - This **`feat/automated-build-test`** branch adds opt-in **Hardware-in-the-Loop (HIL) automated build testing**, **transactional SAPP auto-flashing** (`z8_sapp_bridge.py`), **reversible PTP remote camera control** (`z8_ptp_control.py`), **4-layer `Z8 Extensions (Page 0x05D5)` 7-view / 52+ row submenu verification** (`z8_ext_menu.py`), **25 Hz anti-sudden-power-off blackbox flight recording & crash autopsy** (`z8_blackbox.py`), clean-room **Mode 2 HIL C responder source** (`hil_firmware/hil_ptp_ext.h/.c`), and an **AI Agent onboarding contract** (`AGENTS.md` + `skills/z8-hil-autotest/SKILL.md`).
+> - **3 Permanent Safety Floors** remain enforced even in active HIL mode: (1) SAPP blocks all raw NOR/NAND/memory writes and refuses `dev_extract == true`; (2) `FormatStore (0x100F)` is permanently blocked and `DeleteObject (0x100B)` physically refuses to delete pre-existing user card handles; (3) `CameraStateGuard` restores every modified camera property in LIFO order inside `finally:`.
+
+---
+
+## Automated HIL Build-Test, SAPP & 25 Hz Blackbox Branch
+
+| Module | Capability |
+|---|---|
+| [`z8_autotest.py`](z8_autotest.py) | 13-step sequential build-test orchestrator (`run`, `menu`, `deploy-and-test`, `inspect-ext-menu`, `ext-menu-test`, `blackbox-watch`, `sapp-status`, `capabilities`, `list-actions`), deterministic exit codes (`0/2/3/4/5`), `build_test_report.json` + `.md`. |
+| [`z8_blackbox.py`](z8_blackbox.py) | 25 Hz anti-sudden-power-off flight recorder covering all 12 diagnostic sources (including newly unlocked 3-core Nikon ITRON RTOS scheduler `0xA04983220` + EL1 exception frames `0xA04B6FB50`), per-frame `os.fsync()` to `blackbox_flight.ndjson`, `300 ms` pre-watchdog TCB stack dump (`emergency_pre_crash_dump.json`), and instant `CRASH_AUTOPSY_REPORT.md` on abrupt USB disconnect. |
+| [`z8_ext_menu.py`](z8_ext_menu.py) | 4-layer zero-OCR localization for `Z8 Extensions (Page 0x05D5)` (`MENU_STACK` + `ExtUiCtx 'NFU1'` + `PhotoMenuCtx 'PMNU'` + odd-address-safe UTF-16LE widget slots `0xA032BD4A8` + `ExtCfgCtx 'NFC1'` `1,152 B` 7/7 IEEE CRC-32 validation), supporting Mode 2 zero-button traversal (`caps & 0x200`) and Mode 1 reactive read-only fallback. |
+| [`z8_ptp_control.py`](z8_ptp_control.py) | Full `0x1014/0x1015/0x1016` DeviceProp codec, LiveView/AF/Still (`0x9207`)/Movie (`0x920A/B`), USB media header/footer audit, `new_handles`-only auto-cleanup, and LIFO `CameraStateGuard`. |
+| [`z8_sapp_bridge.py`](z8_sapp_bridge.py) | Auto-discovers `ZFlashCli.exe`/`sapp` and `VID_1209&PID_0001` ports (Windows `winreg` / Linux `/dev/serial/by-id`), enforces `model == Z8` & `dev_extract == False`, and executes `revert -> check --upload -> install`. |
+| [`hil_firmware/hil_ptp_ext.h`](hil_firmware/hil_ptp_ext.h) & [`.c`](hil_firmware/hil_ptp_ext.c) | 100% clean-room C11 scalar (`0` FP/SIMD, `0` `.data/.bss`) Mode 2 `NF_PTP_OP_HIL_EXT = 10` protocol & responder (`FAST_DIAG`, `KEY_INJECT`, `EXT_CFG_OP`, `READ_CARD_DIAG`, EL1 panic latch). Zero proprietary firmware binaries are stored in this repository. |
+
+```bash
+# Quick AI Agent / CI start (always append '< /dev/null' on WSL2!)
+python3 z8_autotest.py capabilities --json < /dev/null
+python3 z8_autotest.py inspect-ext-menu --json < /dev/null
+python3 z8_autotest.py run --suite daily-ops-full --non-interactive --out-dir runs/hil_full < /dev/null
+python3 z8_autotest.py menu   # interactive numbered checklist
+```
+
+---
+
+## LiveDebug Multi-Screen Core (Inherited & Preserved from `main`)
 
 **100% Read-Only USB-C Direct-Connect Multi-Screen Display-Exact Capture (`1024×682` Rear LCD + `1280×960` 120 Hz EVF + `EX 03.00` `168×144` Top Control Panel Digital Twin) & Live EXPEED 7 RTOS/EL1 Kernel Telemetry Suite for Physical Nikon Z8 Cameras — Licensed under `CC BY-NC-SA 4.0` + [`EXCEPTIONS.md`](EXCEPTIONS.md)**
 
-> **100% Read-Only Safety Guarantee**: This toolkit **never** flashes firmware, **never** writes memory cards, **never** writes camera RAM or MMIO registers, and **never** issues mutating standard PTP commands (`SetDevicePropValue`, `InitiateCapture`, `DeleteObject`, etc. are blocked in `ptp_contract.py` and verified by `selftest-ro`).
+> **Read-Only Core Guarantee (`z8_livedebug.py`)**: `z8_livedebug.py` remains **100% read-only** (`python3 z8_livedebug.py selftest-ro` passes 9/9) and now also decodes the 3-core Nikon ITRON RTOS scheduler (`0xA04983220`) in `telemetry` and `logs`.
 >
 > **Firmware Prerequisite**: Live DRAM framebuffer, `engine1548` `YYUV+Alpha` OSD, and RTOS/EL1 telemetry require a physical Nikon Z8 running a read-only `FXP2` (`0x95e0`–`0x95e3`) Pure EL1 diagnostic build (such as companion [`SweetSourFox/fenestra-z8`](https://github.com/SweetSourFox/fenestra-z8), verified live on `V4.16` / **`Build ID 0x567ed61` V6.6 HalRecal**). Standard stock firmware without `FXP2` cannot expose EXPEED 7 DRAM over USB-C.
 

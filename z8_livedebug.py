@@ -77,6 +77,9 @@ ADDR_SHOOTING_VIEW        = 0xA0282DAB8
 ADDR_MENU_STACK           = 0xA032B5160
 ADDR_CONT_MODE            = 0xA03D7C7A4
 ADDR_ERR_HIST             = 0xA03E04F44
+ADDR_PER_CPU_TBL          = 0xA04983220
+ADDR_EXC_FRAME_TBL        = 0xA04B6FB50
+ADDR_GLOBAL_SPINLOCK      = 0xA04B70510
 ADDR_CSL1                 = 0xA1171B000
 ADDR_STANDBY_QUIESCE      = 0xA1171B050
 ADDR_REGISTRY_ROOT        = 0xA1171B080
@@ -156,7 +159,7 @@ BANK_STATE_NAMES = {
 }
 LANG_NAMES = {0: "en", 1: "ja", 8: "zh-CN", 9: "zh-TW"}
 CONT_MODE_NAMES = {0: "S", 1: "CL", 2: "CH", 3: "C30", 4: "C120", 5: "C60", 6: "C15"}
-HDF_STYLE_NAMES = {0: "Standard", 1: "BlackMist", 2: "WhiteMist", 3: "RedHalation"}
+HDF_STYLE_NAMES = {0: "Standard", 1: "BlackMist", 2: "WhiteMist", 3: "RedHalation", 4: "HalationAura"}
 
 HB_SLOT_NAMES = {
     0: "JPEG_LANE0", 1: "JPEG_LANE1", 2: "JPEG_HELPER1", 3: "JPEG_HELPER2",
@@ -563,6 +566,44 @@ def decode_smp_pool(rm: ReadOnlyReader, lut_ptr: int) -> dict[str, Any]:
         "generation": generation,
         "helpers": helpers,
     }
+
+
+def decode_nikon_rtos_scheduler(rm: ReadOnlyReader) -> dict[str, Any]:
+    """Decode Nikon Z8 C3.11 native 3-core ITRON RTOS scheduler + per-CPU active exception frames."""
+    g_spin = rm.u32(ADDR_GLOBAL_SPINLOCK)
+    per_cpus = struct.unpack("<3Q", rm.read(ADDR_PER_CPU_TBL, 24))
+    exc_ptrs = struct.unpack("<3Q", rm.read(ADDR_EXC_FRAME_TBL, 24))
+    cpus: list[dict[str, Any]] = []
+    for cpu in range(3):
+        tcb, entry, disp, irqd, st, prio = 0, 0, 0, 0, 0, 0
+        pva = to_raw_dram(per_cpus[cpu], 0x54)
+        if pva:
+            blk = rm.read(pva, 0x54)
+            tcb = struct.unpack_from("<Q", blk, 0)[0]
+            disp = struct.unpack_from("<I", blk, 0x14)[0]
+            irqd = struct.unpack_from("<I", blk, 0x50)[0]
+            dtcb = to_raw_dram(tcb, 0x30)
+            if dtcb:
+                tb = rm.read(dtcb, 0x30)
+                st, prio = tb[0x18], tb[0x19]
+                desc = to_raw_dram(struct.unpack_from("<Q", tb, 0x10)[0], 0x18)
+                if desc:
+                    entry = rm.u64(desc + 0x10)
+        efp = to_raw_dram(exc_ptrs[cpu], 0x110)
+        exc_elr = rm.u64(efp + 0x100) if efp else 0
+        cpus.append({
+            "cpu": f"CPU{cpu}",
+            "current_tcb": hex(tcb),
+            "task_entry_pc": hex(entry),
+            "idle": (tcb == 0),
+            "disp_flag": disp,
+            "irq_depth": irqd,
+            "tcb_state": st,
+            "tcb_prio": prio,
+            "exc_active": bool(efp),
+            "exc_elr": hex(exc_elr) if efp else None,
+        })
+    return {"global_spinlock": g_spin, "cpus": cpus}
 
 
 def decode_stock_errors(rm: ReadOnlyReader) -> dict[str, Any]:
@@ -1228,6 +1269,17 @@ def format_logs_dashboard(report: dict[str, Any], tail_n: int = 16) -> str:
     lines.append(
         f"    Heartbeats (0xA11641808): active={hb.get('active_count', 0)}/8  stalled={hb.get('stalled_count', 0)}"
     )
+    rtos = report.get("rtos_scheduler") or {}
+    if rtos.get("cpus"):
+        lines.append(
+            f"    Nikon 3-Core ITRON Scheduler (0xA04983220): global_spinlock={rtos.get('global_spinlock', 0)}"
+        )
+        for c in rtos["cpus"]:
+            lines.append(
+                f"      {c['cpu']}: {'IDLE' if c.get('idle') else 'RUN '} tcb={c['current_tcb']} "
+                f"entry={c['task_entry_pc']} prio={c['tcb_prio']} state={c['tcb_state']} "
+                f"disp={c['disp_flag']} irq_d={c['irq_depth']} exc={c['exc_active']}"
+            )
     for s in hb.get("slots") or []:
         age_str = f"{s['age_ms']:.1f}ms" if s["age_ms"] is not None else "-"
         tag = "STALLED!" if s["stalled"] else ("BUSY" if s["busy"] else "idle")
@@ -2177,6 +2229,7 @@ def main() -> int:
             el1_arch = decode_el1_arch_state(el1_regs)
             kernel_gates = decode_kernel_gates(rm)
             heartbeats = decode_heartbeats(rm, cntpct=cntpct, cntfrq=cntfrq)
+            rtos_scheduler = decode_nikon_rtos_scheduler(rm)
             live_logs = decode_live_logs(rm, ptrs, tail_n=16)
             display_osd = read_display_osd_state(rm)
             toplcd = read_toplcd_state(transport, rm=rm, snap=snaps[-1] if snaps else None)
@@ -2210,6 +2263,7 @@ def main() -> int:
                 "ptrs": {k: (hex(v) if isinstance(v, int) else v) for k, v in ptrs.items()},
                 "kernel_gates": kernel_gates,
                 "heartbeats": heartbeats,
+                "rtos_scheduler": rtos_scheduler,
                 "surfaces": surfaces,
                 "display_osd": display_osd,
                 "toplcd": toplcd,
@@ -2249,6 +2303,7 @@ def main() -> int:
                 "ptrs": {k: (hex(v) if isinstance(v, int) else v) for k, v in ptrs.items()},
                 "kernel_gates": decode_kernel_gates(rm),
                 "heartbeats": decode_heartbeats(rm, cntpct=cntpct, cntfrq=cntfrq),
+                "rtos_scheduler": decode_nikon_rtos_scheduler(rm),
                 "display_osd": read_display_osd_state(rm),
                 "flight": decode_flight_ring(rm, cntfrq=cntfrq),
                 "live_logs": decode_live_logs(rm, ptrs, tail_n=max(24, args.tail)),

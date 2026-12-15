@@ -1,11 +1,11 @@
 """FXT1 framed PTP transactions over a binary child-process pipe, not USB/IP."""
 import struct
-from ptp_contract import validate_transfer
+from ptp_contract import MAX_CONTROL_READ, validate_transfer
 
 HEADER = struct.Struct('<4sHHII')
 TRANSFER = struct.Struct('<HHI')
-MAX_FRAME = 4096
-OPEN, READ, WRITE, CLOSE = 1, 2, 3, 4
+MAX_FRAME = MAX_CONTROL_READ + 64
+OPEN, READ, WRITE, CLOSE, COMMAND = 1, 2, 3, 4, 5
 REPLY, PTP_ERROR, FATAL = 0x8000, 0xfffe, 0xffff
 
 
@@ -44,21 +44,29 @@ def write_frame(stream, kind, seq, data=b''):
     stream.flush()
 
 
-def pack_transfer(opcode, params, payload, maximum):
-    params = validate_transfer(opcode, params, payload, maximum)
+def pack_transfer(opcode, params, payload, maximum, *, allow_control=False, allow_delete=False):
+    params = validate_transfer(
+        opcode, params, payload, maximum,
+        allow_control=allow_control, allow_delete=allow_delete,
+    )
     return (TRANSFER.pack(opcode, len(params), maximum) +
             struct.pack('<' + 'I' * len(params), *params) +
             (bytes(payload) if payload is not None else b''))
 
 
-def unpack_transfer(kind, data):
-    if len(data) < TRANSFER.size or kind not in (READ, WRITE):
+def unpack_transfer(kind, data, *, allow_control=False, allow_delete=False):
+    if len(data) < TRANSFER.size or kind not in (READ, WRITE, COMMAND):
         raise ValueError('PTP pipe transfer header')
     opcode, count, maximum = TRANSFER.unpack_from(data)
     end = TRANSFER.size + count * 4
-    if count > 5 or end > len(data) or (kind == READ and end != len(data)):
+    if count > 5 or end > len(data) or (kind in (READ, COMMAND) and end != len(data)):
         raise ValueError('PTP pipe transfer parameters')
+    if kind == COMMAND and maximum != 0:
+        raise ValueError('PTP pipe command requires maximum=0')
     params = struct.unpack_from('<' + 'I' * count, data, TRANSFER.size)
     payload = data[end:] if kind == WRITE else None
-    validate_transfer(opcode, params, payload, maximum)
+    validate_transfer(
+        opcode, params, payload, maximum,
+        allow_control=allow_control, allow_delete=allow_delete,
+    )
     return opcode, params, payload, maximum

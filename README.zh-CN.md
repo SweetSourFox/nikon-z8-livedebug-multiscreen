@@ -1,16 +1,46 @@
-# Nikon Z8 LiveDebug Multi-Screen（尼康 Z8 三屏 1:1 显存实时捕获与内核遥测套件）
+# Nikon Z8 LiveDebug Multi-Screen — 自动化构建测试与 25 Hz 防断电黑匣子分支 (`feat/automated-build-test`)
 
-[English](README.md) | **简体中文** · [商业摄影与诊断授权说明 (`EXCEPTIONS.md`)](EXCEPTIONS.md) · [第三方开源致谢 (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md) · [配套固件分支 (`fenestra-z8`)](https://github.com/SweetSourFox/fenestra-z8) · [色彩与胶片工作台 (`open-camera-color-studio`)](https://github.com/SweetSourFox/open-camera-color-studio)
+[English](README.md) | **简体中文** · [AI Agent 快速上手契约 (`AGENTS.md`)](AGENTS.md) · [Agent Skill (`skills/z8-hil-autotest/SKILL.md`)](skills/z8-hil-autotest/SKILL.md) · [商业摄影与诊断授权说明 (`EXCEPTIONS.md`)](EXCEPTIONS.md) · [第三方开源致谢 (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md) · [配套固件分支 (`fenestra-z8`)](https://github.com/SweetSourFox/fenestra-z8) · [色彩与胶片工作台 (`open-camera-color-studio`)](https://github.com/SweetSourFox/open-camera-color-studio)
 
 [![License: CC BY-NC-SA 4.0 + EXCEPTIONS.md](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0_%2B_EXCEPTIONS.md-blue.svg)](LICENSE)
-[![100% 只读自检通过](https://img.shields.io/badge/Camera_Access-100%25_%E5%8F%AA%E8%AF%BB_(9%2F9_%E8%87%AA%E6%A3%80)-brightgreen.svg)](#安全护栏9-项-100-只读自检合约)
-[![Z8 物理真机实测](https://img.shields.io/badge/Physical_Nikon_Z8-V6.6_0x567ed61_%E7%9C%9F%E6%9C%BA%E5%AE%9E%E6%B5%8B-orange.svg)](#物理真机三屏-11-同框实测)
+[![分支: feat/automated-build-test](https://img.shields.io/badge/Branch-feat%2Fautomated--build--test_(HIL_%2B_SAPP_%2B_25Hz_黑匣子)-blueviolet.svg)](#自动化构建测试sapp-刷机与-25-hz-防突然关机黑匣子)
+[![只读主分支完整保留](https://img.shields.io/badge/main_主分支-100%25_纯只读_(9%2F9_自检)-brightgreen.svg)](#安全护栏9-项-100-只读自检合约)
+[![Z8 物理真机实测](https://img.shields.io/badge/Physical_Nikon_Z8-真机_HIL_%2B_3核RTOS实测-orange.svg)](#物理真机三屏-11-同框实测)
 [![免刷驱动直连](https://img.shields.io/badge/USB--C_Host-%E5%85%8D%E5%88%B7%E9%A9%B1%E5%8A%A8_WPD_%2B_WSL2_%2B_PyUSB-purple.svg)](#快速上手)
-[![肩屏 EX 03.00](https://img.shields.io/badge/Top--LCD-EX_03.00_168x144_(3%2C024_B_SPI2)-teal.svg)](#肩屏-168144-硬件考据与像素级数字孪生)
 
-**面向物理尼康 Z8 的 100% 只读 USB-C 直连多屏显存实时捕获与 EXPEED 7 内核遥测套件：支持主屏 (`1024×682`) 1:1 屏幕级合成、120 Hz 电子取景器 EVF (`1280×960`) 实时直出、官方规格 `168×144` (`EX 03.00` `3,024 B` SPI2) 肩屏数字孪生，以及 EL1 寄存器 / 64 槽 Flight Ring 实时内核日志 — 采用与另外两个开源仓库完全同步的 `CC BY-NC-SA 4.0` + [`EXCEPTIONS.md`](EXCEPTIONS.md) 开源协议。**
+> **分支隔离与安全说明**：
+> - **`main` 主分支**保持 **100% 纯只读**不动（仅包含只读遥测与抓屏工具 `z8_livedebug.py`）。
+> - **`feat/automated-build-test` 分支**新增**硬件在环（HIL）13 步自动构建测试与交互式勾选菜单**（`z8_autotest.py`）、**SAPP 自动事务刷机桥接**（`z8_sapp_bridge.py`）、**可逆 PTP 远程控机与自动清样**（`z8_ptp_control.py`）、**`Z8 扩展设置 (Page 0x05D5)` 四层无 OCR 精准定位与 7 视图 / 52+ 项测试引擎**（`z8_ext_menu.py`）、**25 Hz 防突然自动关机黑匣子与死因解剖器**（`z8_blackbox.py`）、净室开源 **Mode 2 HIL C 响应端源码**（`hil_firmware/hil_ptp_ext.h/.c`），以及 **AI Agent 极速上手契约**（`AGENTS.md` + `skills/z8-hil-autotest/SKILL.md`）。
+> - **3 条永久不可突破安全底线**：① SAPP 严禁裸写 NOR/NAND 且拒绝 `dev_extract == true`；② 永久熔断 `FormatStore (0x100F)`，`DeleteObject (0x100B)` 物理锁死仅允许删除本轮新建测试样张，绝不触碰卡内既有用户照片；③ `CameraStateGuard` 在 `finally:` 中严格逆序 100% 还原所有相机参数与扩展配置。
 
-> **100% 只读安全承诺**：本工具组**绝不刷写固件**、**绝不写入存储卡**、**绝不写入相机 RAM 或 MMIO 寄存器**，且在主机合约层（`ptp_contract.py`）与固件层双重拦截所有会修改相机状态的 PTP 指令（支持开机前先跑 `selftest-ro` 9 项全检）。
+---
+
+## 自动化构建测试、SAPP 刷机与 25 Hz 防突然关机黑匣子
+
+| 模块文件 | 核心能力 |
+|---|---|
+| [`z8_autotest.py`](z8_autotest.py) | 13 步顺序构建测试总控与交互菜单（`run`、`menu`、`deploy-and-test`、`inspect-ext-menu`、`ext-menu-test`、`blackbox-watch`、`sapp-status`、`capabilities`、`list-actions`），支持固定退出码（`0/2/3/4/5`）与 `build_test_report.json` / `.md` 报告。 |
+| [`z8_blackbox.py`](z8_blackbox.py) | 覆盖机身全部 12 大实时诊断源（含新解锁尼康 3 核 ITRON RTOS 调度器 `0xA04983220` 与每核 EL1 异常帧表 `0xA04B6FB50`），`40 ms` 逐帧 `os.fsync()` 写入 `blackbox_flight.ndjson` + `last_gasp_state.json`，`300 ms` 前兆触发卡死 TCB 内核栈抢救转储（`emergency_pre_crash_dump.json`），突发断连瞬间自动生成 `CRASH_AUTOPSY_REPORT.md`。 |
+| [`z8_ext_menu.py`](z8_ext_menu.py) | `Z8 扩展设置 (0x05D5)` 四层无 OCR 精准定位（`MENU_STACK` + `ExtUiCtx 'NFU1'` + `PhotoMenuCtx 'PMNU'` + 奇数地址安全 UTF-16LE 实时控件槽 + `ExtCfgCtx 'NFC1'` `1,152 B` 7/7 IEEE CRC-32 校验），自动适配 Mode 2 零按键全遍历（`caps & 0x200`）与 Mode 1 只读自动感应。 |
+| [`z8_ptp_control.py`](z8_ptp_control.py) | 完整 `0x1014/0x1015/0x1016` 属性编解码、实时取景/AF/静图（`0x9207`）/短片（`0x920A/B`）控制、原片拉取头尾校验、`new_handles` 自动清样与 `CameraStateGuard` 逆序还原。 |
+| [`z8_sapp_bridge.py`](z8_sapp_bridge.py) | 自动发现 `ZFlashCli.exe`/`sapp` 与 `VID_1209&PID_0001` 端口，强制校验 `model == Z8` 与 `dev_extract == False`，全自动执行 `revert → check --upload → install`。 |
+| [`hil_firmware/hil_ptp_ext.h`](hil_firmware/hil_ptp_ext.h) & [`.c`](hil_firmware/hil_ptp_ext.c) | 100% 净室 C11 标量 Mode 2 `NF_PTP_OP_HIL_EXT = 10` 协议源码（`0` FP/SIMD、`0` `.data/.bss`），仓库内不包含任何专有固件二进制包。 |
+
+```bash
+# AI Agent / CI 一键上手（WSL2 下请务必附带 '< /dev/null'）
+python3 z8_autotest.py capabilities --json < /dev/null
+python3 z8_autotest.py inspect-ext-menu --json < /dev/null
+python3 z8_autotest.py run --suite daily-ops-full --non-interactive --out-dir runs/hil_full < /dev/null
+python3 z8_autotest.py menu   # 人类交互式编号勾选菜单
+```
+
+---
+
+## 只读三屏捕获与内核遥测核心（完整继承自 `main`）
+
+**面向物理尼康 Z8 的 100% 只读 USB-C 直连多屏显存实时捕获与 EXPEED 7 内核遥测套件：支持主屏 (`1024×682`) 1:1 屏幕级合成、120 Hz 电子取景器 EVF (`1280×960`) 实时直出、官方规格 `168×144` (`EX 03.00` `3,024 B` SPI2) 肩屏数字孪生，以及 EL1 寄存器 / 3 核 ITRON RTOS 调度器 / 64 槽 Flight Ring 实时内核日志 — 采用与另外两个开源仓库完全同步的 `CC BY-NC-SA 4.0` + [`EXCEPTIONS.md`](EXCEPTIONS.md) 开源协议。**
+
+> **只读核心不变 (`z8_livedebug.py`)**：`z8_livedebug.py` 始终保持 **100% 纯只读**（`python3 z8_livedebug.py selftest-ro` 9/9 全绿），并新增 3 核尼康 ITRON RTOS 调度器（`0xA04983220`）实时解码。
 >
 > **固件前置说明**：实时 DRAM 显存、`engine1548` `YYUV+Alpha` 透明 OSD 以及 RTOS/EL1 内核遥测需要物理尼康 Z8 运行包含只读 `FXP2` (`0x95e0`–`0x95e3`) 接口的 Pure EL1 调试固件（如配套仓库 [`SweetSourFox/fenestra-z8`](https://github.com/SweetSourFox/fenestra-z8)，已在物理 Z8 `V4.16` / **`Build ID 0x567ed61` V6.6 HalRecal** 上完成全量实测）。未开启 `FXP2` 的纯原厂固件无法通过 USB-C 读取 EXPEED 7 显存。
 
