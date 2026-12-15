@@ -29,7 +29,7 @@
 ## 核心特性一览
 
 1. **后屏 (`1024×682`) 100% 屏幕级四层合成 (`z8_screen_capture.py`)**：
-   - 直接从 EXPEED 7 DRAM 读取原厂 ISP NV12 画面，经过宿主侧 Layer0 调色（开箱即用纯 Python/NumPy `.cube` 四面体 3D LUT；编译可选 C 核后 `~37 ms` 实现 Bit-Exact LUT + V6.6 卤化 + 暗部颗粒 V2），再实时读取 `engine1548` OpenVG `YYUV` + `Alpha` 前台显存 (`0xA02E741F0`) 与实时 Q6 色彩矩阵 (`0xA02810D9E`)，按 `engine1548` 精确整数 Alpha 混合公式合成出与真机屏幕像素一致的画面。
+   - 直接从 EXPEED 7 DRAM 读取原厂 ISP NV12 画面，经过宿主侧 Layer0 调色（开箱即用纯 Python/NumPy `.cube` 四面体 3D LUT；编译可选 C 核后 `~37 ms` 实现 Bit-Exact LUT + V6.6 光学红晕 + 暗部颗粒 V2），再实时读取 `engine1548` OpenVG `YYUV` + `Alpha` 前台显存 (`0xA02E741F0`) 与实时 Q6 色彩矩阵 (`0xA02810D9E`)，按 `engine1548` 精确整数 Alpha 混合公式合成出与真机屏幕像素一致的画面。
    - **独创 Alpha 引导零损稀疏读取**：先读 8-bit `Alpha` 遮罩层，仅按需读取非透明区域的 `YYUV` 显存块，后屏 OSD USB 传输流量直降 **76.8%** 且 **0 像素损失**。
 2. **120 Hz 电子取景器 EVF (`1280×960` 画布 / `1280×852` 视口) 满血直出**：
    - 支持 `--wait-evf` 自动监测眼传感器切换 (`0xA02810470 == 1`，`119.66–120.02 Hz`)，完整抓出取景器内全部矢量参数与实时硬件弹窗（如实测抓到的黄色 `⚠ HOT CARD` 存储卡高温警告），OSD 带宽狂省 **91.1%**（`217,564 B / 2,457,600 B`）。
@@ -118,7 +118,7 @@ python3 z8_livedebug.py grab-dram --mode evidence --out-dir runs/evidence
 ### 4. 宿主侧 Layer0 调色引擎说明（零二进制开箱即用 + 可选 Bit-Exact C 核）
 
 - **默认开箱模式（纯 Python `.cube` 3D LUT）**：通过 `--assets-root <卡内目录>` 或 `Z8_CARD_ASSETS_ROOT` 指定 `.cube` 目录，`z8_screen_grade.py` 自动启用纯 NumPy 向量化四面体 3D LUT 插值，**零预编译二进制、全平台开箱即用**。
-- **可选 Bit-Exact V6.6 C 加速核（`LUT + V6.6 卤化 + 暗部颗粒 V2`，`~30–37 ms`）**：若本地同时克隆了配套固件仓库 [`SweetSourFox/fenestra-z8`](https://github.com/SweetSourFox/fenestra-z8)，可在本地按需编译 `host_grader/`（源码单独标注 `GPL-3.0-only`）：
+- **可选 Bit-Exact V6.6 C 加速核（`LUT + V6.6 光学红晕 + 暗部颗粒 V2`，`~30–37 ms`）**：若本地同时克隆了配套固件仓库 [`SweetSourFox/fenestra-z8`](https://github.com/SweetSourFox/fenestra-z8)，可在本地按需编译 `host_grader/`（源码单独标注 `GPL-3.0-only`）：
   ```bash
   ./host_grader/build_host_grader.sh --fenestra-root /path/to/fenestra-z8
   ```
@@ -140,7 +140,7 @@ python3 z8_livedebug.py grab-dram --mode evidence --out-dir runs/evidence
 | 仓库 | 定位 | 开源协议 |
 | :--- | :--- | :--- |
 | **`SweetSourFox/nikon-z8-livedebug-multiscreen`** *（本仓库）* | 100% 只读 USB-C 三屏 1:1 实时捕获 + EXPEED 7 内核遥测套件 | `CC BY-NC-SA 4.0 + EXCEPTIONS.md` *（可选 `host_grader/` 为 `GPL-3.0-only`）* |
-| [**`SweetSourFox/fenestra-z8`**](https://github.com/SweetSourFox/fenestra-z8) | 尼康 Z8 C3.11 胶片卤化 V6 (`0x567ed61`) 与暗部负片颗粒 V2 固件分支 | `CC BY-NC-SA 4.0 + EXCEPTIONS.md` *（保留逐文件 SPDX）* |
+| [**`SweetSourFox/fenestra-z8`**](https://github.com/SweetSourFox/fenestra-z8) | 尼康 Z8 C3.11 胶片红晕（光晕）V6 (`0x567ed61`) 与暗部负片颗粒 V2 固件分支 | `CC BY-NC-SA 4.0 + EXCEPTIONS.md` *（保留逐文件 SPDX）* |
 | [**`SweetSourFox/open-camera-color-studio`**](https://github.com/SweetSourFox/open-camera-color-studio) | 原厂免刷机 `.NP3` (`0310`) 灵活色彩预设、38 波段光谱胶片 `.cube` 与校准工作台 | `CC BY-NC-SA 4.0 + EXCEPTIONS.md` |
 
 ---
