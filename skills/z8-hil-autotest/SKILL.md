@@ -29,10 +29,17 @@ Verifies:
 - **Layer 3**: Odd-address-safe UTF-16LE live widget slots (`0xA032BD4A8 + 24*(0xFC + 0..14)`)
 - **Layer 4**: `ExtCfgCtx` (`'NFC1'`, `1,152 B`) 7/7 IEEE 802.3 CRC-32 validation + hardware gate sync (`0xA116D3400`, `0xA116D3480`)
 
-### Step 3: Run Automated Build Test (or Deploy-and-Test via SAPP)
+### Step 3: Run Automated Build Test, Preview Soak, or Deploy-and-Test via SAPP
 - On already-booted firmware:
   ```bash
   python3 z8_autotest.py run --suite daily-ops-full --non-interactive --out-dir ./test_run < /dev/null
+  # Or targeted V6.7 StabPerf priority/performance gate + 45s LiveView Halation soak (auto 8s starvation brake):
+  python3 z8_autotest.py run --suite v67-stabperf-gate --non-interactive --out-dir ./v67_gate < /dev/null
+  python3 z8_autotest.py soak-preview --duration 45 --af-interval 5 --out-dir ./soak_run < /dev/null
+  ```
+- Offline forensic analysis of any `blackbox_flight.ndjson` (with optional local ELF symbol resolution):
+  ```bash
+  python3 z8_autotest.py analyze-blackbox --in ./soak_run --elf /path/to/payload.elf --write-md ./soak_run/ANALYSIS.md
   ```
 - Transactional SAPP flash + auto-boot detect + full HIL suite:
   ```bash

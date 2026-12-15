@@ -18,13 +18,17 @@ if str(REPO_ROOT) not in sys.path:
 
 from ptp_contract import validate_transfer  # noqa: E402
 from z8_blackbox import (  # noqa: E402
+    ADDR_MENU_STACK,
+    ADDR_PER_CPU_TBL,
     BlackboxRecorder,
     HIL_FAST_DIAG_BYTES,
     HIL_FAST_DIAG_MAGIC,
     HIL_PANIC_MAGIC,
     NF_PTP_HIL_CAP_BIT,
     SuddenCameraDisconnectError,
+    analyze_blackbox_recording,
     decode_fast_diag_packet,
+    sample_readonly_fast,
 )
 from z8_ext_menu import (  # noqa: E402
     ADDR_TEXT_RECORD_TABLE,
@@ -526,6 +530,147 @@ class TestBlackboxAntiPowerOff(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_fast_diag_packet(b"BAD!" + b"\x00" * (HIL_FAST_DIAG_BYTES - 4))
 
+    def test_analyze_blackbox_detects_cpu2_prio_starvation_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nd_bad = Path(td) / "bad_blackbox.ndjson"
+            lines: list[str] = []
+            # 5 idle menu frames (should not dilute trailing active grading window)
+            for i in range(5):
+                lines.append(json.dumps({
+                    "host_ts": 100.0 + i * 0.5,
+                    "uptime_s": 5.0 + i * 0.5,
+                    "build_id": "0x0567ed61",
+                    "menu": {"page_hex": "0x5d5"},
+                    "ext_ui": {"active": True, "view_name": "VIEW_FILMSIM"},
+                    "filmsim": {"hdf_style_name": "RedHalation", "hdf_level": 2, "wysiwyg_preview": 1},
+                    "layer0": {"active_route": 1, "route_name": "PAUSED", "last_hdf_us": 0, "frame_us": 0, "fps_milli": 0, "grades": 10},
+                    "rtos": {"cpus": [
+                        {"cpu": "CPU0", "idle": False, "task_entry_pc": "0x401e2d7c", "tcb_prio": 30},
+                        {"cpu": "CPU1", "idle": True, "task_entry_pc": "0x0", "tcb_prio": 0},
+                        {"cpu": "CPU2", "idle": True, "task_entry_pc": "0x0", "tcb_prio": 0},
+                    ]},
+                    "heartbeats": [],
+                    "watchdog": {"stalled_slots": 0},
+                    "stock_err": {"err_nz": False},
+                    "panic": {"latched": False},
+                    "fxcrash_present": False,
+                }))
+            # 12 trailing active LiveView frames with CPU2 prio=29 pinned over 9.6s (>5s) and frame_us > 33.3ms
+            for i in range(12):
+                lines.append(json.dumps({
+                    "host_ts": 110.0 + i * 0.8,
+                    "uptime_s": 10.0 + i * 0.8,
+                    "build_id": "0x0567ed61",
+                    "menu": {"page_hex": "0x5d7"},
+                    "ext_ui": {"active": False, "view_name": "VIEW_FILMSIM"},
+                    "filmsim": {"hdf_style_name": "RedHalation", "hdf_level": 2, "wysiwyg_preview": 1},
+                    "layer0": {"active_route": 0, "route_name": "LCD", "last_hdf_us": 42000, "last_lut_us": 4100, "last_grain_us": 1500, "frame_us": 52000, "fps_milli": 19200, "grades": 20 + i},
+                    "rtos": {"cpus": [
+                        {"cpu": "CPU0", "idle": False, "task_entry_pc": "0x401e2d7c", "tcb_prio": 30},
+                        {"cpu": "CPU1", "idle": False, "task_entry_pc": "0x409dc86c", "tcb_prio": 29},
+                        {"cpu": "CPU2", "idle": False, "task_entry_pc": "0x40986e08", "tcb_prio": 29},
+                    ]},
+                    "heartbeats": [],
+                    "watchdog": {"stalled_slots": 0},
+                    "stock_err": {"err_nz": False},
+                    "panic": {"latched": False},
+                    "fxcrash_present": False,
+                }))
+            nd_bad.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            rep = analyze_blackbox_recording(nd_bad)
+            self.assertEqual(rep["diagnosis"]["classification"], "CPU_PRIO_STARVATION_WATCHDOG")
+            self.assertEqual(rep["cpu_active_window"]["CPU2"]["prio_le39_busy_pct"], 100.0)
+            self.assertEqual(rep["layer0_stats"]["frame_us"]["max"], 52000.0)
+
+            # Healthy demoted-priority recording (CPU2 prio=45 > WTDG_C3 prio=40, frame_us=14ms) -> HEALTHY_NO_FAULT
+            nd_ok = Path(td) / "ok_blackbox.ndjson"
+            ok_lines = [
+                json.dumps({
+                    "host_ts": 200.0 + i * 0.5,
+                    "uptime_s": 20.0 + i * 0.5,
+                    "build_id": "0x06700001",
+                    "menu": {"page_hex": "0x5d7"},
+                    "ext_ui": {"active": False, "view_name": "VIEW_FILMSIM"},
+                    "filmsim": {"hdf_style_name": "RedHalation", "hdf_level": 2, "wysiwyg_preview": 1},
+                    "layer0": {"active_route": 0, "route_name": "LCD", "last_hdf_us": 7500, "frame_us": 14000, "fps_milli": 29970, "grades": 100 + i},
+                    "rtos": {"cpus": [
+                        {"cpu": "CPU0", "idle": False, "task_entry_pc": "0x401e2d7c", "tcb_prio": 30},
+                        {"cpu": "CPU1", "idle": True, "task_entry_pc": "0x0", "tcb_prio": 0},
+                        {"cpu": "CPU2", "idle": False, "task_entry_pc": "0x40986e08", "tcb_prio": 45},
+                    ]},
+                    "heartbeats": [],
+                    "watchdog": {"stalled_slots": 0},
+                    "stock_err": {"err_nz": False},
+                    "panic": {"latched": False},
+                    "fxcrash_present": False,
+                })
+                for i in range(12)
+            ]
+            nd_ok.write_text("\n".join(ok_lines) + "\n", encoding="utf-8")
+            rep_ok = analyze_blackbox_recording(nd_ok)
+            self.assertEqual(rep_ok["diagnosis"]["classification"], "HEALTHY_NO_FAULT")
+            self.assertEqual(rep_ok["cpu_active_window"]["CPU2"]["prio_le39_busy_pct"], 0.0)
+
+    def test_sample_readonly_fast_caches_tcb_and_menu_rpcs(self) -> None:
+        class _CountingReader(_FakeDramReader):
+            def __init__(self) -> None:
+                super().__init__()
+                self.read_calls = 0
+
+                class _Dbg:
+                    def registers(self_inner) -> dict[str, str]:
+                        return {"CNTPCT_EL0": "0x16e36000", "CNTFRQ_EL0": "0x16e3600", "CurrentEL": "0x4", "DAIF": "0x0"}
+
+                self.debug = _Dbg()
+
+            def read(self, addr: int, length: int) -> bytes:
+                self.read_calls += 1
+                return super().read(addr, length)
+
+        rm = _CountingReader()
+        # Seed 2-level MENU_STACK -> page_id=0x05D5, selected=4+2=6, desc->count=14, depth=2
+        rm.put(ADDR_MENU_STACK, struct.pack("<Q", 0xA032B6000))
+        rm.put(0xA032B6000, struct.pack("<IIIIQ", 8, 0, 2, 0, 0xA032B6100))
+        rm.put(0xA032B6100, struct.pack("<QQ", 0xA032B6200, 0xA032B6300))
+        pg = bytearray(0x60)
+        struct.pack_into("<I", pg, 0x00, 0x05D50001)
+        struct.pack_into("<H", pg, 0x32, 4)
+        struct.pack_into("<Q", pg, 0x50, 0xA032B6400)
+        struct.pack_into("<H", pg, 0x58, 2)
+        rm.put(0xA032B6300, bytes(pg))
+        desc = bytearray(0x40)
+        struct.pack_into("<H", desc, 0x20, 14)
+        rm.put(0xA032B6400, bytes(desc))
+
+        # Seed CPU0 per_cpu -> TCB -> desc -> entry_pc 0x401E2D7C
+        rm.put(ADDR_PER_CPU_TBL, struct.pack("<3Q", 0xA04983238, 0, 0))
+        rm.put(0xA04983238, struct.pack("<Q", 0xA04986000))
+        tcb = bytearray(0x30)
+        struct.pack_into("<Q", tcb, 0x10, 0xA04986100)
+        tcb[0x18] = 1
+        tcb[0x19] = 30
+        rm.put(0xA04986000, bytes(tcb))
+        tdesc = bytearray(0x20)
+        struct.pack_into("<Q", tdesc, 0x10, 0x401E2D7C)
+        rm.put(0xA04986100, bytes(tdesc))
+
+        cache: dict[str, Any] = {}
+        f1, _ = sample_readonly_fast(rm, cache=cache)
+        calls_f1 = rm.read_calls
+        rm.read_calls = 0
+        f2, _ = sample_readonly_fast(rm, cache=cache)
+        calls_f2 = rm.read_calls
+
+        for fr in (f1, f2):
+            self.assertEqual(fr["menu"]["page_id"], 0x05D5)
+            self.assertEqual(fr["menu"]["selected"], 6)
+            self.assertEqual(fr["menu"]["count"], 14)
+            self.assertEqual(fr["menu"]["depth"], 2)
+            self.assertEqual(fr["rtos"]["cpus"][0]["task_entry_pc"], "0x401e2d7c")
+        self.assertLess(calls_f2, calls_f1, f"Expected cached frame 2 ({calls_f2} RPCs) < frame 1 ({calls_f1} RPCs)")
+        self.assertIn(0xA04986000, cache.get("tcb_entry_cache", {}))
+        self.assertIn(0xA032B6400, cache.get("menu_desc_counts", {}))
+
 
 class TestHostCHilResponderASan(unittest.TestCase):
     def test_compile_and_run_hil_ptp_ext_c_under_asan_ubsan(self) -> None:
@@ -548,6 +693,10 @@ static HilRuntimeState g_state;
 static uint8_t g_wd[32];
 static uint8_t g_fl_ring[64 * 32];
 static uint64_t g_fl_head = 2ULL;
+static uint8_t g_menu_hdr[24];
+static uint64_t g_menu_ptrs[2];
+static uint8_t g_menu_pg[0x60];
+static uint8_t g_menu_desc[0x40];
 
 uint64_t hil_host_cntpct(void) { return g_tick; }
 uint32_t hil_host_cntfrq(void) { return 24000000u; }
@@ -558,6 +707,27 @@ int hil_host_safe_read(uint64_t addr, void *dst, uint32_t len) {
     if (addr == UINT64_C(0x401FE060) && len == 4u) {
         uint32_t bid = 0xCAFEBABEu;
         memcpy(dst, &bid, 4u);
+        return 1;
+    }
+    if (addr == UINT64_C(0xA032B5160) && len == 8u) {
+        uint64_t p = UINT64_C(0xA032B6000);
+        memcpy(dst, &p, 8u);
+        return 1;
+    }
+    if (addr == UINT64_C(0xA032B6000) && len <= sizeof(g_menu_hdr)) {
+        memcpy(dst, g_menu_hdr, len);
+        return 1;
+    }
+    if (addr >= UINT64_C(0xA032B6100) && addr + len <= UINT64_C(0xA032B6100) + sizeof(g_menu_ptrs)) {
+        memcpy(dst, ((const uint8_t *)g_menu_ptrs) + (addr - UINT64_C(0xA032B6100)), len);
+        return 1;
+    }
+    if (addr == UINT64_C(0xA032B6300) && len <= sizeof(g_menu_pg)) {
+        memcpy(dst, g_menu_pg, len);
+        return 1;
+    }
+    if (addr == UINT64_C(0xA032B6420) && len == 2u) {
+        memcpy(dst, g_menu_desc + 0x20u, 2u);
         return 1;
     }
     if (addr == UINT64_C(0xA11641908) && len <= 32u) {
@@ -579,6 +749,24 @@ int main(void) {
     memset(&g_state, 0, sizeof(g_state));
     memset(g_wd, 0, sizeof(g_wd));
     memset(g_fl_ring, 0, sizeof(g_fl_ring));
+    memset(g_menu_hdr, 0, sizeof(g_menu_hdr));
+    memset(g_menu_pg, 0, sizeof(g_menu_pg));
+    memset(g_menu_desc, 0, sizeof(g_menu_desc));
+    {
+        uint32_t stride = 8u, depth = 2u, ident = 0x05D50001u;
+        uint64_t data_p = UINT64_C(0xA032B6100), desc_p = UINT64_C(0xA032B6400);
+        uint16_t scroll = 4u, rel = 2u, cnt = 14u;
+        memcpy(g_menu_hdr + 0u, &stride, 4u);
+        memcpy(g_menu_hdr + 8u, &depth, 4u);
+        memcpy(g_menu_hdr + 16u, &data_p, 8u);
+        g_menu_ptrs[0] = UINT64_C(0xA032B6200);
+        g_menu_ptrs[1] = UINT64_C(0xA032B6300);
+        memcpy(g_menu_pg + 0x00u, &ident, 4u);
+        memcpy(g_menu_pg + 0x32u, &scroll, 2u);
+        memcpy(g_menu_pg + 0x50u, &desc_p, 8u);
+        memcpy(g_menu_pg + 0x58u, &rel, 2u);
+        memcpy(g_menu_desc + 0x20u, &cnt, 2u);
+    }
     HilHostHooks hooks = {
         .state = &g_state,
         .read_cntpct = hil_host_cntpct,
@@ -643,6 +831,10 @@ int main(void) {
     const HilFastDiagResp *resp = (const HilFastDiagResp *)dout;
     assert(resp->magic == HIL_FAST_DIAG_MAGIC);
     assert(resp->build_id == 0xCAFEBABEu);
+    assert(resp->menu_page_id == 0x05D5u);
+    assert(resp->menu_selected == 6u);
+    assert(resp->menu_count == 14u);
+    assert(resp->menu_depth == 2u);
     assert(resp->wd_stalled_slots == 5u);
     assert(resp->wd_dumps_written == 2u);
     assert(resp->wd_last_err == 7u);

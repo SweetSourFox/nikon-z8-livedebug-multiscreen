@@ -19,8 +19,8 @@
 
 | 模块文件 | 核心能力 |
 |---|---|
-| [`z8_autotest.py`](z8_autotest.py) | 13 步顺序构建测试总控与交互菜单（`run`、`menu`、`deploy-and-test`、`inspect-ext-menu`、`ext-menu-test`、`blackbox-watch`、`sapp-status`、`capabilities`、`list-actions`），支持固定退出码（`0/2/3/4/5`）与 `build_test_report.json` / `.md` 报告。 |
-| [`z8_blackbox.py`](z8_blackbox.py) | 覆盖机身全部 12 大实时诊断源（含新解锁尼康 3 核 ITRON RTOS 调度器 `0xA04983220` 与每核 EL1 异常帧表 `0xA04B6FB50`），`40 ms` 逐帧 `os.fsync()` 写入 `blackbox_flight.ndjson` + `last_gasp_state.json`，`300 ms` 前兆触发卡死 TCB 内核栈抢救转储（`emergency_pre_crash_dump.json`），突发断连瞬间自动生成 `CRASH_AUTOPSY_REPORT.md`。 |
+| [`z8_autotest.py`](z8_autotest.py) | 13 步顺序构建测试总控与交互菜单（`run` 含 `v67-stabperf-gate`、`soak-preview` 含 8 秒 CPU 饥饿急停保护、`analyze-blackbox` 离线黑匣子解剖、`menu`、`deploy-and-test`、`inspect-ext-menu`、`ext-menu-test`、`blackbox-watch`、`sapp-status`、`capabilities`、`list-actions`），固定退出码（`0/2/3/4/5`）与 `build_test_report.json` / `.md` 报告。 |
+| [`z8_blackbox.py`](z8_blackbox.py) | 覆盖机身全部 12 大实时诊断源（含 3 核尼康 ITRON RTOS 调度器 `0xA04983220`、每核 EL1 异常帧表 `0xA04B6FB50`、TCB/菜单缓存加速 Mode 1 采样，以及离线 `analyze_blackbox_recording()` 根因分类器与可选 ELF 符号解析），`40 ms` 逐帧 `os.fsync()` 写入 `blackbox_flight.ndjson` + `last_gasp_state.json`，`300 ms` 前兆触发卡死 TCB 内核栈抢救转储（`emergency_pre_crash_dump.json`），突发断连瞬间自动生成 `CRASH_AUTOPSY_REPORT.md`。 |
 | [`z8_ext_menu.py`](z8_ext_menu.py) | `Z8 扩展设置 (0x05D5)` 四层无 OCR 精准定位（`MENU_STACK` + `ExtUiCtx 'NFU1'` + `PhotoMenuCtx 'PMNU'` + 奇数地址安全 UTF-16LE 实时控件槽 + `ExtCfgCtx 'NFC1'` `1,152 B` 7/7 IEEE CRC-32 校验），自动适配 Mode 2 零按键全遍历（`caps & 0x200`）与 Mode 1 只读自动感应。 |
 | [`z8_ptp_control.py`](z8_ptp_control.py) | 完整 `0x1014/0x1015/0x1016` 属性编解码、实时取景/AF/静图（`0x9207`）/短片（`0x920A/B`）控制、原片拉取头尾校验、`new_handles` 自动清样与 `CameraStateGuard` 逆序还原。 |
 | [`z8_sapp_bridge.py`](z8_sapp_bridge.py) | 自动发现 `ZFlashCli.exe`/`sapp` 与 `VID_1209&PID_0001` 端口，强制校验 `model == Z8` 与 `dev_extract == False`，全自动执行 `revert → check --upload → install`。 |
@@ -31,6 +31,8 @@
 python3 z8_autotest.py capabilities --json < /dev/null
 python3 z8_autotest.py inspect-ext-menu --json < /dev/null
 python3 z8_autotest.py run --suite daily-ops-full --non-interactive --out-dir runs/hil_full < /dev/null
+python3 z8_autotest.py soak-preview --duration 45 --af-interval 5 --out-dir runs/soak < /dev/null
+python3 z8_autotest.py analyze-blackbox --in runs/soak --json
 python3 z8_autotest.py menu   # 人类交互式编号勾选菜单
 ```
 

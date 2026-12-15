@@ -107,25 +107,25 @@ static int safe_read(uint64_t addr, void *dst, uint32_t len) {
     return g_hooks.read_mem(addr, dst, len);
 }
 #else
-/* Bare-metal Z8 C3.11 + V6.7 exact symbol entry points */
+/* Bare-metal Z8 C3.11 + dynamic ext_cfg_* linker bindings (resolved via hil.ld) */
 #define FN(a, t) ((t)(uintptr_t)UINT64_C(a))
 #define ROM_CARD_OPEN    FN(0x402DD4F8, int32_t  (*)(const char *, uint32_t, uint32_t))
 #define ROM_CARD_CLOSE   FN(0x402DD558, uint32_t (*)(int32_t))
 #define ROM_CARD_READ    FN(0x402DD6C8, uint32_t (*)(int32_t, void *, uint32_t, uint32_t *))
 
-#define EXT_CFG_SNAPSHOT        FN(0x401B2508, void (*)(void *))
-#define EXT_CFG_APPLY_LIVE      FN(0x401B2830, void (*)(uint8_t, uint8_t, uint8_t))
-#define EXT_CFG_APPLY_LP_STORE  FN(0x401B290C, void (*)(uint8_t))
-#define EXT_CFG_APPLY_FILMSIM   FN(0x401B29A8, void (*)(const void *))
-#define EXT_CFG_APPLY_LUT       FN(0x401B2B78, void (*)(uint8_t, uint8_t, uint8_t, uint8_t))
-#define EXT_CFG_CLEAR_LUT       FN(0x401B2C6C, void (*)(void))
-#define EXT_CFG_RESET_LUT_PREV  FN(0x401B2C8C, void (*)(void))
-#define EXT_CFG_APPLY_PORTRAIT  FN(0x401B2CAC, void (*)(uint32_t))
-#define EXT_CFG_APPLY_SQ_MSTR   FN(0x401B2D20, void (*)(uint32_t))
-#define EXT_CFG_APPLY_SQ_MODE   FN(0x401B2D84, void (*)(uint32_t, uint32_t))
-#define EXT_CFG_APPLY_C64_LIM   FN(0x401B2EE8, void (*)(uint32_t))
-#define EXT_CFG_APPLY_PREF_DRV  FN(0x401B2F84, void (*)(uint32_t))
-#define EXT_CFG_REQ_ACTION      FN(0x401B28EC, void (*)(uint32_t))
+extern void ext_cfg_snapshot(void *out);
+extern void ext_cfg_apply_live(uint8_t req, uint8_t mute, uint8_t pb_key);
+extern void ext_cfg_apply_live_storage(uint8_t storage_target);
+extern void ext_cfg_apply_filmsim(const void *cfg);
+extern void ext_cfg_apply_lut(uint8_t master_on, uint8_t preview_on, uint8_t still_on, uint8_t live_on);
+extern void ext_cfg_clear_lut(void);
+extern void ext_cfg_reset_lut_preview(void);
+extern void ext_cfg_apply_portrait(uint32_t on);
+extern void ext_cfg_apply_sq_master(uint32_t master_on);
+extern void ext_cfg_apply_sq_mode_mute(uint32_t mode, uint32_t mute_on);
+extern void ext_cfg_apply_c64_limit(uint32_t limit);
+extern void ext_cfg_apply_pref_drive(uint32_t pref_drive);
+extern void ext_cfg_request_action(uint32_t act_bit);
 
 static HilRuntimeState *hil_state_ptr(void) {
     return (HilRuntimeState *)(uintptr_t)HIL_STATE_VA;
@@ -165,6 +165,11 @@ static int safe_read(uint64_t addr, void *dst, uint32_t len) {
     return 1;
 }
 #endif
+
+static uint16_t safe_u16(uint64_t addr) {
+    uint8_t b[2];
+    return safe_read(addr, b, 2u) ? rd16(b) : 0u;
+}
 
 static uint32_t safe_u32(uint64_t addr) {
     uint8_t b[4];
@@ -210,22 +215,26 @@ static uint32_t handle_fast_diag(const uint8_t *in, uint32_t in_bytes,
         r->mtx_hs_owner_lo = read_mutex_owner_lo(VA_MTX_HS_OBJ, mtx_cnt);
     }
 
-    /* Active MENU_STACK top */
+    /* Active MENU_STACK top (matches Nikon Z8 C3.11 layout: +0 stride, +8 depth, +16 data_ptr) */
     uint64_t stk_va = norm_dram(safe_u64(VA_MENU_STACK), 24u);
     if (stk_va) {
         uint8_t sb[24];
         if (safe_read(stk_va, sb, 24u)) {
-            uint32_t depth = rd32(sb + 16u);
+            uint32_t stride = rd32(sb + 0u);
+            uint32_t depth  = rd32(sb + 8u);
+            uint64_t arr    = norm_dram(rd64(sb + 16u), 8u);
             r->menu_depth = (uint8_t)(depth > 255u ? 255u : depth);
-            uint64_t arr = norm_dram(rd64(sb + 8u), 8u);
-            if (depth > 0u && depth <= 32u && arr) {
-                uint64_t pg = norm_dram(safe_u64(arr + (uint64_t)(depth - 1u) * 8u), 0x60u);
+            if (stride >= 8u && stride <= 256u && depth > 0u && depth <= 32u && arr) {
+                uint64_t pg = norm_dram(safe_u64(arr + (uint64_t)(depth - 1u) * (uint64_t)stride), 0x60u);
                 if (pg) {
                     uint8_t pb[0x60];
                     if (safe_read(pg, pb, 0x60u)) {
-                        r->menu_page_id  = rd16(pb + 0x0Au);
-                        r->menu_count    = rd16(pb + 0x30u);
+                        r->menu_page_id  = (uint16_t)(rd32(pb + 0x00u) >> 16u);
                         r->menu_selected = (uint16_t)(rd16(pb + 0x32u) + rd16(pb + 0x58u));
+                        uint64_t desc = rd64(pb + 0x50u);
+                        if (desc) {
+                            r->menu_count = safe_u16(desc + 0x20u);
+                        }
                     }
                 }
             }
@@ -584,47 +593,47 @@ static uint32_t handle_ext_cfg_op(const uint8_t *in, uint32_t in_bytes,
     if (cmd == HIL_CFG_SNAPSHOT) {
         if (*out_bytes < 476u) { *out_bytes = 0u; return NF_ARG; }
         hil_zero(out, 476u);
-        EXT_CFG_SNAPSHOT(out);
+        ext_cfg_snapshot(out);
         *out_bytes = 476u;
         return NF_OK;
     }
     if (cmd == HIL_CFG_APPLY_LIVE) {
         if (plen < 3u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_LIVE(p[0], p[1], p[2]);
+        ext_cfg_apply_live(p[0], p[1], p[2]);
     } else if (cmd == HIL_CFG_APPLY_LP_STORE) {
         if (plen < 1u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_LP_STORE(p[0]);
+        ext_cfg_apply_live_storage(p[0]);
     } else if (cmd == HIL_CFG_APPLY_FILMSIM) {
         if (plen < 64u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_FILMSIM(p);
+        ext_cfg_apply_filmsim(p);
     } else if (cmd == HIL_CFG_APPLY_LUT) {
         if (plen < 4u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_LUT(p[0], p[1], p[2], p[3]);
+        ext_cfg_apply_lut(p[0], p[1], p[2], p[3]);
     } else if (cmd == HIL_CFG_CLEAR_LUT) {
-        EXT_CFG_CLEAR_LUT();
+        ext_cfg_clear_lut();
     } else if (cmd == HIL_CFG_RESET_LUT_PREV) {
-        EXT_CFG_RESET_LUT_PREV();
+        ext_cfg_reset_lut_preview();
     } else if (cmd == HIL_CFG_APPLY_PORTRAIT) {
         if (plen < 1u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_PORTRAIT(p[0] ? 1u : 0u);
+        ext_cfg_apply_portrait(p[0] ? 1u : 0u);
     } else if (cmd == HIL_CFG_APPLY_SQ_MSTR) {
         if (plen < 1u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_SQ_MSTR(p[0] ? 1u : 0u);
+        ext_cfg_apply_sq_master(p[0] ? 1u : 0u);
     } else if (cmd == HIL_CFG_APPLY_SQ_MODE) {
         if (plen < 2u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_SQ_MODE(p[0], p[1]);
+        ext_cfg_apply_sq_mode_mute(p[0], p[1]);
     } else if (cmd == HIL_CFG_APPLY_C64_LIM) {
         if (plen < 1u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_C64_LIM((uint32_t)p[0]);
+        ext_cfg_apply_c64_limit((uint32_t)p[0]);
     } else if (cmd == HIL_CFG_APPLY_PREF_DRV) {
         if (plen < 1u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_APPLY_PREF_DRV((uint32_t)p[0]);
+        ext_cfg_apply_pref_drive((uint32_t)p[0]);
     } else if (cmd == HIL_CFG_REQ_ACTION) {
         if (plen < 4u) { *out_bytes = 0u; return NF_ARG; }
         uint32_t act = rd32(p);
         /* Never expose RESET_ALL (bit 7) via arbitrary test op without explicit guard */
         if (act == 0u || (act & (1u << 7u)) != 0u) { *out_bytes = 0u; return NF_ARG; }
-        EXT_CFG_REQ_ACTION(act);
+        ext_cfg_request_action(act);
     } else {
         *out_bytes = 0u;
         return NF_UNSUP;

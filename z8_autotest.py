@@ -35,6 +35,7 @@ from z8_blackbox import (  # noqa: E402
     BlackboxRecorder,
     NF_PTP_HIL_CAP_BIT,
     SuddenCameraDisconnectError,
+    analyze_blackbox_recording,
     decode_nikon_rtos_scheduler_ro,
 )
 from z8_ext_menu import (  # noqa: E402
@@ -110,6 +111,7 @@ SUITES: dict[str, list[int]] = {
     "readonly-smoke": [1, 2, 8, 11, 13],
     "quick-build-gate": [1, 2, 3, 4, 6, 7, 13],
     "ext-features-focus": [1, 2, 5, 8, 10, 11, 12, 13],
+    "v67-stabperf-gate": [1, 2, 3, 5, 6, 7, 8, 9, 12, 13],
     "daily-ops-full": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
 }
 
@@ -377,7 +379,7 @@ def run_autotest_suite(
                             pre_snap_cache = snap1
                             lv_res = {"skipped": True, "reason": "already_streaming"}
                             l0_1 = snap1.get("layer0") or {}
-                            if not (l0_1.get("magic_ok") and (l0_1.get("fps_milli") or 0) > 0):
+                            if not (l0_1.get("magic_ok") and l0_1.get("active_route") in (0, 3)):
                                 lv_res = ctrl.start_liveview(step=sid)
                             bb.sleep_monitored(0.6, interval_ms=40.0, step_name=sid, action_detail="layer0_observe")
                             snap2 = take_telemetry_snapshot(rm, ptrs, idx=1)
@@ -506,12 +508,48 @@ def run_autotest_suite(
                         elif idx == 6:
                             rounds = []
                             warns_before = len(bb.warnings)
-                            for r_i in range(3):
-                                res = ctrl.drive_af_cycle(step=sid, action=f"af_round_{r_i + 1}")
-                                rounds.append(res)
-                                bb.sleep_monitored(0.15, interval_ms=40.0, step_name=sid, action_detail=f"af_cool_{r_i + 1}")
+                            frames_before = bb.frames_recorded
+                            bak_ext_06: dict[str, Any] | None = None
+                            hil_grading_enabled = False
+                            try:
+                                if has_hil:
+                                    bak_ext_06 = hil.snapshot_ext_cfg_for_restore()
+                                    fs_b = bytearray.fromhex(bak_ext_06["filmsim_raw_64b"])
+                                    if len(fs_b) == 64:
+                                        fs_b[25] = 2  # HDF Medium
+                                        fs_b[29] = 1  # WYSIWYG LiveView preview ON
+                                        fs_b[30] = 3  # RedHalation
+                                        hil.ext_cfg_apply(3, bytes(fs_b))
+                                        hil_grading_enabled = True
+                                        bb.sleep_monitored(0.25, interval_ms=40.0, step_name=sid, action_detail="hal_wysiwyg_warmup")
+                                for r_i in range(3):
+                                    res = ctrl.drive_af_cycle(step=sid, action=f"af_round_{r_i + 1}")
+                                    rounds.append(res)
+                                    bb.sleep_monitored(0.15, interval_ms=40.0, step_name=sid, action_detail=f"af_cool_{r_i + 1}")
+                            finally:
+                                if bak_ext_06 is not None:
+                                    hil.restore_ext_cfg_snapshot(bak_ext_06)
+
                             new_warns = len(bb.warnings) - warns_before
                             serr = decode_stock_errors(rm)
+                            step_frames = list(bb.recent_frames)[-(bb.frames_recorded - frames_before):] if bb.frames_recorded > frames_before else []
+                            af_ms = sorted(float(r.get("elapsed_ms", 0.0)) for r in rounds if r.get("elapsed_ms") is not None)
+                            af_p50 = round(af_ms[len(af_ms) // 2], 1) if af_ms else 0.0
+                            af_max = round(af_ms[-1], 1) if af_ms else 0.0
+                            c2_busy = 0
+                            c2_min_prio = 255
+                            max_hdf_us = 0
+                            max_frame_us = 0
+                            for fr in step_frames:
+                                cpus = (fr.get("rtos") or {}).get("cpus") or []
+                                if len(cpus) >= 3 and not cpus[2].get("idle"):
+                                    c2_busy += 1
+                                    c2_min_prio = min(c2_min_prio, int(cpus[2].get("tcb_prio", 255)))
+                                l0_f = fr.get("layer0") or {}
+                                max_hdf_us = max(max_hdf_us, int(l0_f.get("last_hdf_us", 0) or 0))
+                                max_frame_us = max(max_frame_us, int(l0_f.get("frame_us", 0) or 0))
+                            c2_busy_pct = round(c2_busy * 100.0 / len(step_frames), 1) if step_frames else 0.0
+                            c2_prio_str = str(c2_min_prio) if c2_min_prio < 255 else "IDLE"
                             # Note: in MF / lens cap on, AFDrive may return PTP 0x2019/0xA004;
                             # still verify ZERO stalls, ZERO warnings, ZERO stock errors!
                             any_ok = any(r.get("ok") for r in rounds)
@@ -520,9 +558,22 @@ def run_autotest_suite(
                             st = _make_step_result(
                                 meta,
                                 status,
-                                f"3 AF rounds completed (af_ok={sum(1 for r in rounds if r.get('ok'))}/3), "
-                                f"blackbox_new_warnings={new_warns}, err_nz={serr['err_nz']}",
-                                details={"rounds": rounds, "new_warnings": new_warns, "stock_errors": serr},
+                                f"3 AF rounds (ok={sum(1 for r in rounds if r.get('ok'))}/3, p50={af_p50}ms max={af_max}ms), "
+                                f"CPU2={c2_busy_pct}%(min_prio={c2_prio_str}), L0_max=hdf:{max_hdf_us}us/f:{max_frame_us}us, "
+                                f"hil_hal={hil_grading_enabled}, warns={new_warns}",
+                                details={
+                                    "rounds": rounds,
+                                    "af_latency_ms": {"p50": af_p50, "max": af_max},
+                                    "cpu2_telemetry": {
+                                        "samples": len(step_frames),
+                                        "busy_pct": c2_busy_pct,
+                                        "min_tcb_prio": None if c2_min_prio == 255 else c2_min_prio,
+                                    },
+                                    "layer0_max_us": {"last_hdf_us": max_hdf_us, "frame_us": max_frame_us},
+                                    "hil_halation_wysiwyg_injected": hil_grading_enabled,
+                                    "new_warnings": new_warns,
+                                    "stock_errors": serr,
+                                },
                                 elapsed_s=time.monotonic() - t0,
                                 remediation=None if (ok and any_ok) else "Lens may be in MF or lens cap attached; attach AF lens in AF-S/AF-C for full focus lock.",
                             )
@@ -1214,6 +1265,280 @@ def cmd_deploy_and_test(args: argparse.Namespace) -> int:
     return rc
 
 
+def _format_blackbox_analysis_md(analysis: dict[str, Any]) -> str:
+    diag = analysis.get("diagnosis") or {}
+    l0 = analysis.get("layer0_stats") or {}
+    dt = analysis.get("poll_dt_ms") or {}
+    lines = [
+        "# Nikon Z8 Blackbox Forensic Analysis",
+        "",
+        f"- **Source NDJSON**: `{analysis.get('file')}`",
+        f"- **Build ID**: `{analysis.get('build_id')}` | **Frames**: `{analysis.get('frames_total')}` (`{analysis.get('active_grading_frames')}` active LiveView frames over `{analysis.get('active_window_s')}s`)",
+        f"- **Uptime Span**: `{analysis.get('uptime_start_s')}s` -> `{analysis.get('uptime_end_s')}s` | **Host Poll Interval**: p50=`{dt.get('p50', 0)} ms`, avg=`{dt.get('avg', 0)} ms`, max=`{dt.get('max', 0)} ms`",
+        f"- **Root-Cause Classification**: **`{diag.get('classification', '?')}`**",
+        f"- **Diagnosis**: {diag.get('summary', '')}",
+        "",
+        "## Active-Window 3-Core RTOS Occupancy",
+        "",
+        "| Core | Idle % | Busy % | `prio <= 39` Busy % | Top Tasks (Symbol / PC / Prio) |",
+        "|---|---:|---:|---:|---|",
+    ]
+    cpu_act = analysis.get("cpu_active_window") or {}
+    for cname in ("CPU0", "CPU1", "CPU2"):
+        c = cpu_act.get(cname) or {}
+        top_s = ", ".join(
+            f"`{t['symbol']}` (p{t['prio']}, {t['pct']}%)" for t in (c.get("top_tasks") or [])[:3]
+        ) or "IDLE"
+        lines.append(
+            f"| `{cname}` | {c.get('idle_pct', 0):.1f}% | {c.get('busy_pct', 0):.1f}% | {c.get('prio_le39_busy_pct', 0):.1f}% | {top_s} |"
+        )
+    lines.extend([
+        "",
+        "## Active-Window Layer0 Timing Percentiles",
+        "",
+        "| Metric | Count | Min | p50 | Avg | p95 | Max |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ])
+    for key, label in (
+        ("last_hdf_us", "last_hdf_us (us)"),
+        ("last_lut_us", "last_lut_us (us)"),
+        ("last_grain_us", "last_grain_us (us)"),
+        ("frame_us", "frame_us (us)"),
+        ("fps_hz", "fps_hz (Hz)"),
+    ):
+        st = l0.get(key) or {}
+        lines.append(
+            f"| `{label}` | {st.get('count', 0)} | {st.get('min', 0)} | {st.get('p50', 0)} | {st.get('avg', 0)} | {st.get('p95', 0)} | {st.get('max', 0)} |"
+        )
+    trans = analysis.get("transitions") or []
+    if trans:
+        lines.extend([
+            "",
+            f"## State Transitions (last {min(len(trans), 20)} of {len(trans)})",
+            "",
+            "| Frame | Uptime | Page | ExtUI | HDF / WYSIWYG | Layer0 Route (grades) |",
+            "|---:|---:|---|---|---|---|",
+        ])
+        for tr in trans[-20:]:
+            eu_s = f"{tr.get('ext_view')} (active={tr.get('ext_active')})"
+            lines.append(
+                f"| {tr.get('frame')} | {tr.get('uptime_s', 0):.2f}s | `{tr.get('page')}` | {eu_s} | {tr.get('hdf_style')}/L{tr.get('hdf_level')} w={tr.get('wysiwyg')} | {tr.get('l0_route')} ({tr.get('l0_grades')}) |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def cmd_analyze_blackbox(args: argparse.Namespace) -> int:
+    try:
+        analysis = analyze_blackbox_recording(args.input_path, elf_path=args.elf)
+    except Exception as exc:
+        err = {"error": str(exc)}
+        _emit_json(err) if args.json else print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ASSERT_FAIL
+
+    md_text = _format_blackbox_analysis_md(analysis)
+    if args.write_md:
+        args.write_md.parent.mkdir(parents=True, exist_ok=True)
+        args.write_md.write_text(md_text, encoding="utf-8")
+
+    if args.json:
+        _emit_json(analysis)
+    else:
+        print(md_text, end="")
+    return EXIT_PASS
+
+
+def cmd_soak_preview(args: argparse.Namespace) -> int:
+    """Continuous LiveView + HDF/Halation WYSIWYG soak with periodic AF and anti-starvation brake."""
+    out_dir = args.out_dir or (Path.cwd() / f"z8_soak_preview_{time.strftime('%Y%m%d_%H%M%S')}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    starvation_brake_s = 8.0
+    t_all = time.monotonic()
+
+    def _log(msg: str) -> None:
+        if not args.json:
+            print(msg, flush=True)
+
+    try:
+        with open_transport(mode=args.transport, allow_control=True, allow_delete=False) as tp:
+            cli = Client(tp)
+            cli.hello()
+            rm = ReadOnlyReader(cli)
+            build_id_hex = hex(rm.u32(ADDR_BUILD_ID))
+            has_hil = bool(cli.capabilities & NF_PTP_HIL_CAP_BIT)
+            hil_mode = "mode2_hil_auto" if has_hil else "mode1_readonly_fallback"
+            bb = BlackboxRecorder(cli, rm, out_dir)
+            ctrl = NikonController(tp, blackbox=bb, allow_delete=False)
+            hil = HilController(cli, rm, blackbox=bb)
+
+            bak_ext: dict[str, Any] | None = None
+            hil_applied = False
+            af_cycles: list[dict[str, Any]] = []
+            aborted_on_starvation = False
+            abort_reason: str | None = None
+            max_starvation_streak_s = 0.0
+            started_lv = False
+
+            try:
+                # Ensure LiveView is actively streaming on LCD/EVF
+                ptrs = resolve_nf_ptrs(rm)
+                snap0 = take_telemetry_snapshot(rm, ptrs, idx=0)
+                l0_0 = snap0.get("layer0") or {}
+                if not (l0_0.get("magic_ok") and l0_0.get("active_route") in (0, 3)):
+                    _log("[soak] Starting LiveView...")
+                    lv_r = ctrl.start_liveview(step="soak_preview")
+                    started_lv = bool(lv_r.get("ok"))
+
+                # In Mode 2 HIL, apply requested HDF style/level/WYSIWYG atomically with guaranteed restore
+                if has_hil:
+                    bak_ext = hil.snapshot_ext_cfg_for_restore()
+                    fs_b = bytearray.fromhex(bak_ext["filmsim_raw_64b"])
+                    if len(fs_b) == 64:
+                        fs_b[25] = int(args.hdf_level)
+                        fs_b[29] = int(args.wysiwyg)
+                        fs_b[30] = int(args.hdf_style)
+                        hil.ext_cfg_apply(3, bytes(fs_b))
+                        hil_applied = True
+                        _log(
+                            f"[soak] Mode 2 HIL applied HDF style={args.hdf_style} level={args.hdf_level} "
+                            f"wysiwyg={args.wysiwyg} (auto-restored on exit)"
+                        )
+                else:
+                    _log(
+                        f"[soak] Mode 1 read-only ({build_id_hex}): observing current camera HDF/WYSIWYG state "
+                        f"for {args.duration:.1f}s (abort_on_starvation={args.abort_on_starvation})"
+                    )
+
+                t0 = time.monotonic()
+                next_af = t0 + args.af_interval if args.af_interval > 0 else float("inf")
+                starvation_start_m: float | None = None
+                interval_s = max(0.015, args.interval_ms / 1000.0)
+
+                while True:
+                    now = time.monotonic()
+                    elapsed = now - t0
+                    if elapsed >= args.duration:
+                        break
+                    frame = bb.sample(step_name="soak_preview", action_detail="soak_tick")
+
+                    # Track continuous CPU1/CPU2 prio <= 39 occupancy (WTDG_C3 = prio 40 starvation precursor)
+                    c_starving = any(
+                        c.get("cpu") in ("CPU1", "CPU2")
+                        and not c.get("idle")
+                        and int(c.get("tcb_prio", 99)) <= 39
+                        for c in (frame.get("rtos") or {}).get("cpus") or []
+                    )
+                    if c_starving:
+                        if starvation_start_m is None:
+                            starvation_start_m = now
+                        streak = now - starvation_start_m
+                        max_starvation_streak_s = max(max_starvation_streak_s, streak)
+                        if args.abort_on_starvation and streak >= starvation_brake_s:
+                            aborted_on_starvation = True
+                            abort_reason = (
+                                f"Emergency brake tripped after {streak:.1f}s continuous CPU1/CPU2 prio<=39 "
+                                f"starvation (>= {starvation_brake_s:.0f}s threshold); stopping preview to prevent watchdog reboot."
+                            )
+                            _log(f"[soak] EMERGENCY BRAKE: {abort_reason}")
+                            try:
+                                ctrl.end_liveview(step="soak_preview_brake")
+                            except Exception:
+                                pass
+                            break
+                    else:
+                        starvation_start_m = None
+
+                    if now >= next_af:
+                        af_idx = len(af_cycles) + 1
+                        _log(f"[soak +{elapsed:5.1f}s] Driving AF cycle #{af_idx} ...")
+                        af_cycles.append(ctrl.drive_af_cycle(step="soak_preview", action=f"soak_af_{af_idx}"))
+                        next_af = time.monotonic() + args.af_interval
+
+                    spent = time.monotonic() - now
+                    rem = min(interval_s - spent, (t0 + args.duration) - time.monotonic())
+                    if rem > 0.002:
+                        time.sleep(rem)
+
+                if started_lv and not aborted_on_starvation:
+                    try:
+                        ctrl.end_liveview(step="soak_preview_done")
+                    except Exception:
+                        pass
+            finally:
+                if bak_ext is not None:
+                    try:
+                        hil.restore_ext_cfg_snapshot(bak_ext)
+                    except Exception:
+                        pass
+                bb.close()
+
+            serr = decode_stock_errors(rm)
+            fl = decode_flight_ring(rm)
+            analysis = analyze_blackbox_recording(bb.ndjson_path, elf_path=args.elf)
+            diag_cls = (analysis.get("diagnosis") or {}).get("classification", "UNKNOWN")
+            ok = (
+                not aborted_on_starvation
+                and diag_cls == "HEALTHY_NO_FAULT"
+                and not serr["err_nz"]
+                and fl["watchdog"]["stalled_slots"] == 0
+                and not fl["flight_priv"]["has_crash_dump"]
+            )
+            af_ms = sorted(float(r.get("elapsed_ms", 0.0)) for r in af_cycles if r.get("elapsed_ms") is not None)
+            report = {
+                "schema": "z8-hil-soak-preview/v1",
+                "verdict": "PASS" if ok else ("ABORTED_STARVATION_BRAKE" if aborted_on_starvation else "FAIL"),
+                "exit_code": EXIT_PASS if ok else EXIT_ASSERT_FAIL,
+                "build_id": build_id_hex,
+                "hil_mode": hil_mode,
+                "hil_config_injected": hil_applied,
+                "params": {
+                    "duration_s": args.duration,
+                    "interval_ms": args.interval_ms,
+                    "af_interval_s": args.af_interval,
+                    "hdf_style": args.hdf_style,
+                    "hdf_level": args.hdf_level,
+                    "wysiwyg": args.wysiwyg,
+                    "abort_on_starvation": args.abort_on_starvation,
+                },
+                "elapsed_total_s": round(time.monotonic() - t_all, 3),
+                "max_starvation_streak_s": round(max_starvation_streak_s, 2),
+                "aborted_on_starvation": aborted_on_starvation,
+                "abort_reason": abort_reason,
+                "af_summary": {
+                    "cycles": len(af_cycles),
+                    "ok_count": sum(1 for r in af_cycles if r.get("ok")),
+                    "p50_ms": round(af_ms[len(af_ms) // 2], 1) if af_ms else 0.0,
+                    "max_ms": round(af_ms[-1], 1) if af_ms else 0.0,
+                },
+                "post_stock_errors": serr,
+                "post_watchdog": fl["watchdog"],
+                "blackbox": bb.summary(),
+                "analysis": analysis,
+            }
+            p_json = out_dir / "soak_preview_report.json"
+            p_md = out_dir / "soak_preview_report.md"
+            p_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            md_hdr = (
+                f"# Nikon Z8 Preview Soak Report (`{report['verdict']}`)\n\n"
+                f"- **Build ID**: `{build_id_hex}` | **Mode**: `{hil_mode}` | **Elapsed**: `{report['elapsed_total_s']}s`\n"
+                f"- **Max `prio<=39` Starvation Streak**: `{report['max_starvation_streak_s']}s` | **Emergency Brake**: `{aborted_on_starvation}`\n"
+                f"- **AF Cycles**: `{report['af_summary']['ok_count']}/{report['af_summary']['cycles']}` "
+                f"(p50=`{report['af_summary']['p50_ms']}ms`, max=`{report['af_summary']['max_ms']}ms`)\n\n---\n\n"
+            )
+            p_md.write_text(md_hdr + _format_blackbox_analysis_md(analysis), encoding="utf-8")
+            if args.json:
+                _emit_json(report)
+            else:
+                print(f"SOAK VERDICT: {report['verdict']} (diagnosis={diag_cls}) | Report: {p_md}", flush=True)
+            return report["exit_code"]
+    except SuddenCameraDisconnectError as exc:
+        print(f"SUDDEN DISCONNECT DURING SOAK! Crash Autopsy: {exc.autopsy_md}", file=sys.stderr)
+        return EXIT_CRASH_AUTOPSY
+    except Exception as exc:
+        err = {"error": str(exc)}
+        _emit_json(err) if args.json else print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_NOT_CONNECTED
+
+
 def cmd_interactive_menu(args: argparse.Namespace) -> int:
     selected = set(SUITES["daily-ops-full"])
     while True:
@@ -1225,13 +1550,15 @@ def cmd_interactive_menu(args: argparse.Namespace) -> int:
             tag = "RW" if a["mutating"] else "RO"
             print(f"  {mark} {a['index']:2d}. ({tag}) {a['title']}")
         print("-" * 76)
-        print("  Presets: [A] daily-ops-full | [Q] quick-build-gate | [E] ext-features-focus | [R] readonly-smoke")
+        print("  Presets: [A] daily-ops-full | [V] v67-stabperf-gate | [Q] quick-build-gate | [E] ext-features-focus | [R] readonly-smoke")
         print("  Toggle : enter numbers (e.g. '4,7,12') | [GO] Run Selected | [X] Exit")
         choice = input("Select > ").strip().lower()
         if choice in ("x", "quit", "exit"):
             return EXIT_PASS
         if choice == "a":
             selected = set(SUITES["daily-ops-full"])
+        elif choice == "v":
+            selected = set(SUITES["v67-stabperf-gate"])
         elif choice == "q":
             selected = set(SUITES["quick-build-gate"])
         elif choice == "e":
@@ -1298,6 +1625,24 @@ def main() -> int:
     p_bb.add_argument("--out-dir", type=Path, default=None)
     p_bb.add_argument("--json", action="store_true")
 
+    p_ab = sub.add_parser("analyze-blackbox", help="Offline forensic analyzer for blackbox_flight.ndjson (CPU occupancy, Layer0 percentiles, root-cause)")
+    p_ab.add_argument("--in", dest="input_path", type=Path, required=True, help="Path to blackbox_flight.ndjson or run directory")
+    p_ab.add_argument("--elf", type=Path, default=None, help="Optional local firmware ELF for automatic PC symbol resolution")
+    p_ab.add_argument("--write-md", type=Path, default=None, help="Optional path to save formatted Markdown analysis report")
+    p_ab.add_argument("--json", action="store_true")
+
+    p_sk = sub.add_parser("soak-preview", help="Continuous LiveView + HDF/Halation WYSIWYG soak with periodic AF and anti-starvation brake")
+    p_sk.add_argument("--duration", type=float, default=45.0, help="Soak duration in seconds")
+    p_sk.add_argument("--interval-ms", type=float, default=40.0, help="Target blackbox sampling period in milliseconds")
+    p_sk.add_argument("--af-interval", type=float, default=5.0, help="Seconds between AF drives (0 = disable)")
+    p_sk.add_argument("--hdf-style", type=int, default=3, choices=(0, 1, 2, 3, 4), help="HDF style (Mode 2 HIL; 3=RedHalation)")
+    p_sk.add_argument("--hdf-level", type=int, default=2, choices=(0, 1, 2, 3), help="HDF level (Mode 2 HIL; 2=Medium)")
+    p_sk.add_argument("--wysiwyg", type=int, default=1, choices=(0, 1), help="WYSIWYG live preview (Mode 2 HIL; 1=ON)")
+    p_sk.add_argument("--abort-on-starvation", action=argparse.BooleanOptionalAction, default=True, help="Trip emergency brake after >=8s continuous prio<=39 CPU starvation")
+    p_sk.add_argument("--elf", type=Path, default=None, help="Optional local firmware ELF for post-soak symbol resolution")
+    p_sk.add_argument("--out-dir", type=Path, default=None)
+    p_sk.add_argument("--json", action="store_true")
+
     p_run = sub.add_parser("run", help="Run a preset build-test suite or custom ordered list of actions")
     p_run.add_argument("--suite", choices=tuple(SUITES.keys()), default="daily-ops-full")
     p_run.add_argument("--actions", type=str, default=None, help="Comma-separated action numbers or IDs (e.g. 1,2,4,7,13)")
@@ -1338,6 +1683,10 @@ def main() -> int:
         return cmd_ext_menu_test(args)
     if args.cmd == "blackbox-watch":
         return cmd_blackbox_watch(args)
+    if args.cmd == "analyze-blackbox":
+        return cmd_analyze_blackbox(args)
+    if args.cmd == "soak-preview":
+        return cmd_soak_preview(args)
     if args.cmd == "menu":
         return cmd_interactive_menu(args)
     if args.cmd == "deploy-and-test":

@@ -20,9 +20,12 @@ Anti-power-off guarantees:
 """
 from __future__ import annotations
 
+import bisect
 import json
 import os
+import shutil
 import struct
+import subprocess
 import time
 from collections import deque
 from pathlib import Path
@@ -32,6 +35,7 @@ from ptp_client import BackendError, Client, PtpError
 from z8_livedebug import (
     ADDR_BUILD_ID,
     ADDR_ERR_HIST,
+    ADDR_MENU_STACK,
     ADDR_NF_CTRL,
     ADDR_PANEL_BANK_L0,
     ADDR_SQ_STATE,
@@ -44,6 +48,7 @@ from z8_livedebug import (
     HB_STAGE_NAMES,
     HDF_STYLE_NAMES,
     LIVE_EV_NAMES,
+    PAGE_NAMES,
     ReadOnlyReader,
     SMP_PHASE_NAMES,
     TB_STATE_NAMES,
@@ -62,6 +67,7 @@ from z8_livedebug import (
     decode_stock_errors,
     resolve_nf_ptrs,
     to_raw_dram,
+    valid_read_addr,
 )
 
 # Mode 2 HIL FXP2 extension constants (mirror hil_firmware/hil_ptp_ext.h)
@@ -345,15 +351,58 @@ def decode_fast_diag_packet(raw: bytes) -> dict[str, Any]:
     }
 
 
+def _decode_menu_top_fast(rm: ReadOnlyReader, cache: dict[str, Any]) -> dict[str, Any]:
+    """Fast 3-RPC top-of-MENU_STACK decoder (replaces 9-RPC full breadcrumb walk per frame)."""
+    out = {"page_id": 0, "page_hex": "0x0", "selected": 0, "count": 0, "depth": 0}
+    try:
+        stk_va = cache.get("menu_stack_va")
+        if not stk_va:
+            stk_va = to_raw_dram(rm.u64(ADDR_MENU_STACK), 24)
+            if stk_va:
+                cache["menu_stack_va"] = stk_va
+        if not stk_va:
+            return out
+        stride, _, count, _, data_ptr = struct.unpack("<IIIIQ", rm.read(stk_va, 24))
+        out["depth"] = count
+        if not (8 <= stride <= 256 and 1 <= count <= 64):
+            return out
+        data = to_raw_dram(data_ptr, count * stride)
+        if not data:
+            return out
+        page_ptr = to_raw_dram(rm.u64(data + (count - 1) * stride), 96)
+        if not page_ptr:
+            return out
+        pg = rm.read(page_ptr, 96)
+        page_id = struct.unpack_from("<I", pg, 0)[0] >> 16
+        sel = struct.unpack_from("<H", pg, 50)[0] + struct.unpack_from("<H", pg, 88)[0]
+        desc_ptr = struct.unpack_from("<Q", pg, 80)[0]
+        desc_cache = cache.setdefault("menu_desc_counts", {})
+        if desc_ptr in desc_cache:
+            cnt = desc_cache[desc_ptr]
+        else:
+            desc_raw = to_raw_dram(desc_ptr, 64)
+            if not desc_raw and valid_read_addr(desc_ptr, 64):
+                desc_raw = desc_ptr
+            cnt = struct.unpack("<H", rm.read(desc_raw + 32, 2))[0] if desc_raw else 0
+            if desc_ptr:
+                desc_cache[desc_ptr] = cnt
+        out.update({"page_id": page_id, "page_hex": hex(page_id), "selected": sel, "count": cnt})
+    except Exception:
+        pass
+    return out
+
+
 def decode_nikon_rtos_scheduler_ro(
     rm: ReadOnlyReader,
     *,
     cached_per_cpus: tuple[int, int, int] | None = None,
+    tcb_entry_cache: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """Read-only decoder for Nikon Z8 C3.11 3-core ITRON RTOS scheduler + exception frames."""
     g_spin = rm.u32(ADDR_GLOBAL_SPINLOCK)
     per_cpus = cached_per_cpus or struct.unpack("<3Q", rm.read(ADDR_PER_CPU_TBL, 24))
     exc_ptrs = struct.unpack("<3Q", rm.read(ADDR_EXC_FRAME_TBL, 24))
+    tcache = tcb_entry_cache if tcb_entry_cache is not None else {}
     cpus: list[dict[str, Any]] = []
     for cpu in range(3):
         tcb, entry, disp, irqd, st, prio = 0, 0, 0, 0, 0, 0
@@ -367,9 +416,14 @@ def decode_nikon_rtos_scheduler_ro(
             if dtcb:
                 tb = rm.read(dtcb, 0x30)
                 st, prio = tb[0x18], tb[0x19]
-                desc = to_raw_dram(struct.unpack_from("<Q", tb, 0x10)[0], 0x18)
-                if desc:
-                    entry = rm.u64(desc + 0x10)
+                if dtcb in tcache:
+                    entry = tcache[dtcb]
+                else:
+                    desc = to_raw_dram(struct.unpack_from("<Q", tb, 0x10)[0], 0x18)
+                    if desc:
+                        entry = rm.u64(desc + 0x10)
+                        if entry:
+                            tcache[dtcb] = entry
         efp = to_raw_dram(exc_ptrs[cpu], 0x110)
         exc_elr = rm.u64(efp + 0x100) if efp else 0
         cpus.append({
@@ -394,8 +448,12 @@ def sample_readonly_fast(
     cached_lr_va: int | None = None,
     cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """Coalesced Mode 1 blackbox sampler with Layer0 / FilmSim / SMP / 3-Core RTOS telemetry."""
+    """Coalesced ~3x faster Mode 1 blackbox sampler with Layer0 / FilmSim / SMP / 3-Core RTOS telemetry."""
     c = cache if cache is not None else {}
+    fidx = int(c.get("frame_idx", 0))
+    c["frame_idx"] = fidx + 1
+    tcb_cache = c.setdefault("tcb_entry_cache", {})
+
     regs = rm.debug.registers()
     cntpct = int(regs.get("CNTPCT_EL0", "0x0"), 16)
     cntfrq = int(regs.get("CNTFRQ_EL0", "0x16e3600"), 16) or 24_000_000
@@ -442,20 +500,26 @@ def sample_readonly_fast(
     port_on = struct.unpack_from("<I", ctrl_raw, 0x30)[0]
     ui_ptr = to_raw_dram(struct.unpack_from("<Q", ctrl_raw, 0x58)[0], 72)
 
-    panel_l0 = rm.u32(ADDR_PANEL_BANK_L0)
-    menu = decode_menu_state(rm)
-    rtos = decode_nikon_rtos_scheduler_ro(rm, cached_per_cpus=c["per_cpus"])
-    serr = decode_stock_errors(rm)
-    xm6_hw = rm.u32(ADDR_XM6_STATE)
-    xm6_lf = rm.read(ADDR_XM6_LOADED, 8)
-    xm6_loaded, xm6_fault = xm6_lf[0], xm6_lf[6]
+    menu = _decode_menu_top_fast(rm, c)
+    rtos = decode_nikon_rtos_scheduler_ro(rm, cached_per_cpus=c["per_cpus"], tcb_entry_cache=tcb_cache)
+
+    # Low-frequency stable registers: poll every 2nd frame (always on frame 0)
+    if (fidx & 1) == 0 or "serr" not in c:
+        c["panel_l0"] = rm.u32(ADDR_PANEL_BANK_L0)
+        c["serr"] = decode_stock_errors(rm)
+        c["xm6_hw"] = rm.u32(ADDR_XM6_STATE)
+        xm6_lf = rm.read(ADDR_XM6_LOADED, 8)
+        c["xm6_loaded"], c["xm6_fault"] = xm6_lf[0], xm6_lf[6]
+    panel_l0 = c["panel_l0"]
+    serr = c["serr"]
+    xm6_hw, xm6_loaded, xm6_fault = c["xm6_hw"], c["xm6_loaded"], c["xm6_fault"]
 
     # ExtUiCtx (only dereference page when active)
     ext_ui = {
         "active": False, "view": 0, "view_name": "VIEW_ROOT",
         "cursor_row": 0, "row_count": 0, "lang": 0, "reset_armed": False, "reset_done": False,
     }
-    if ui_ptr:
+    if ui_ptr and (menu["page_id"] == 0x05D5 or (fidx & 3) == 0 or "last_ext_ui" not in c):
         ub = rm.read(ui_ptr, 72)
         if struct.unpack_from("<I", ub, 0)[0] == 0x3155464E:
             upage = to_raw_dram(struct.unpack_from("<Q", ub, 8)[0], 0x60)
@@ -475,6 +539,9 @@ def sample_readonly_fast(
                 "cursor_row": crow, "row_count": urc, "lang": ulang,
                 "reset_armed": uarm, "reset_done": udone,
             }
+        c["last_ext_ui"] = ext_ui
+    elif "last_ext_ui" in c:
+        ext_ui = c["last_ext_ui"]
 
     # Resolve & cache FxRegistry -> LiveRuntime & FilmSim pointers
     lr_va = cached_lr_va
@@ -492,7 +559,7 @@ def sample_readonly_fast(
         fs_va = fs_va or 0
         c["fs_va"] = fs_va
 
-    # Layer0Ctx (1 single 464 B read -> exact Halation / HDF preview timing & errors!)
+    # Layer0Ctx (1 single 464 B read EVERY frame -> exact Halation / HDF preview timing & errors!)
     layer0: dict[str, Any] = {}
     l0_va = to_raw_dram(l0_ptr, 464) if anc_magic == 0x56373137 else 0
     if l0_va:
@@ -535,10 +602,12 @@ def sample_readonly_fast(
                 "last_stock_y": hex(u64m(232)),
             }
 
-    # FilmSim runtime (128 B head + 96 B mid -> exact HDF style/WYSIWYG + triple-buffer lv_tb_slots!)
+    # FilmSim runtime (fs_mid 96 B every frame for live lv_tb_slots; fs_b0 128 B on change or every 4th frame)
     filmsim: dict[str, Any] = {}
     if fs_va:
-        fs_b0 = rm.read(fs_va, 128)
+        if "fs_b0" not in c or ext_ui.get("active") or nf_dirty != 0 or (fidx & 3) == 0:
+            c["fs_b0"] = rm.read(fs_va, 128)
+        fs_b0 = c["fs_b0"]
         if struct.unpack_from("<I", fs_b0, 0)[0] == 0x46535231:
             fs_mid = rm.read(fs_va + 4020, 96)
             fcfg = fs_b0[64:128]
@@ -561,10 +630,11 @@ def sample_readonly_fast(
                 "photo0_failed": struct.unpack_from("<I", fs_mid, 20)[0],
             }
 
-    # V71r7SmpPool (1 single 1,008 B chunk at lut_ptr + 1792 -> header + BOTH CPU1/CPU2 helpers!)
+    # V71r7SmpPool: read every frame when live grading active, else every 4th frame
     smp: dict[str, Any] = {}
     lut_va = to_raw_dram(lut_ptr, 2816) if anc_magic == 0x56373137 else 0
-    if lut_va:
+    l0_streaming = layer0.get("active_route") in (0, 3)
+    if lut_va and (l0_streaming or (fidx & 3) == 0 or "last_smp" not in c):
         smp_raw = rm.read(lut_va + 1792, 1008)
         (
             _sm, s_init, s_stop, s_lock, s_jwait, s_preempt,
@@ -596,6 +666,9 @@ def sample_readonly_fast(
             "quarantine_cnt": s_quar,
             "helpers": helpers,
         }
+        c["last_smp"] = smp
+    elif "last_smp" in c:
+        smp = c["last_smp"]
 
     # Incremental FlightRing (only fetched when fl_head moved!)
     fl_events: list[dict[str, Any]] = []
@@ -606,8 +679,9 @@ def sample_readonly_fast(
     # Incremental LiveRuntime.stream.log
     st_head = 0
     st_events: list[dict[str, Any]] = []
-    if lr_va:
+    if lr_va and ((fidx & 1) == 0 or "last_st_head" not in c):
         st_head = rm.u32(lr_va + 13508)
+        c["last_st_head"] = st_head
         if st_head > since_stream_seq:
             oldest = max(0, st_head - 128)
             start = max(since_stream_seq, oldest)
@@ -619,6 +693,8 @@ def sample_readonly_fast(
                     "type": et, "type_name": LIVE_EV_NAMES.get(et, f"EV_{et}"),
                     "a": a, "b": b,
                 })
+    else:
+        st_head = int(c.get("last_st_head", 0))
 
     frame = {
         "source": "readonly_fast_fallback",
@@ -633,13 +709,7 @@ def sample_readonly_fast(
         "daif": daif,
         "standby_quiesce": standby_q,
         "display": "EVF" if panel_l0 == 1 else "LCD",
-        "menu": {
-            "page_id": menu["page_id"],
-            "page_hex": menu["page_hex"],
-            "selected": menu["selected"],
-            "count": menu["count"],
-            "depth": menu["stack_depth"],
-        },
+        "menu": menu,
         "ext_ui": ext_ui,
         "key_inject_active": False,
         "rtos": rtos,
@@ -1136,3 +1206,262 @@ class BlackboxRecorder:
             "ndjson_path": str(self.ndjson_path),
             "last_gasp_path": str(self.last_gasp_path),
         }
+
+
+# ============================================================================
+# Clean-Room Symbol Resolver & Offline Blackbox Forensic Analyzer
+# ============================================================================
+STOCK_C311_SYMBOLS: dict[int, str] = {
+    0x401E2D7C: "nikon_gui_ptp_task",
+    0x40D2D5AC: "itron_worker_pool_entry",
+    0x40189AC0: "itron_sched_dispatch",
+    0x40185D80: "itron_task_exit_trampoline",
+    0x4127AC44: "mcu_key_event_dispatch",
+}
+
+
+def load_elf_symbols(elf_path: Path | None) -> list[tuple[int, str]]:
+    """Load sorted (addr, name) code symbols from an optional local ELF via nm / llvm-nm."""
+    if not elf_path or not Path(elf_path).is_file():
+        return []
+    nm_bin = shutil.which("llvm-nm-21") or shutil.which("llvm-nm") or shutil.which("nm")
+    if not nm_bin:
+        return []
+    try:
+        out = subprocess.check_output([nm_bin, "-n", str(elf_path)], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        return []
+    syms: list[tuple[int, str]] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in ("T", "t") and not parts[2].startswith("$"):
+            try:
+                syms.append((int(parts[0], 16), parts[2]))
+            except ValueError:
+                pass
+    syms.sort(key=lambda x: x[0])
+    return syms
+
+
+def resolve_pc_symbol(pc: int, elf_syms: list[tuple[int, str]] | None = None) -> str:
+    if pc == 0:
+        return "IDLE"
+    if elf_syms:
+        addrs = [a for a, _ in elf_syms]
+        idx = bisect.bisect_right(addrs, pc) - 1
+        if idx >= 0:
+            base, name = elf_syms[idx]
+            delta = pc - base
+            if 0 <= delta < 0x4000:
+                return name if delta == 0 else f"{name}+0x{delta:x}"
+    if pc in STOCK_C311_SYMBOLS:
+        return STOCK_C311_SYMBOLS[pc]
+    return hex(pc)
+
+
+def _stats_summary(vals: list[float]) -> dict[str, Any]:
+    if not vals:
+        return {"count": 0, "min": 0, "p50": 0, "avg": 0, "p95": 0, "max": 0}
+    s = sorted(vals)
+    n = len(s)
+    return {
+        "count": n,
+        "min": round(s[0], 2),
+        "p50": round(s[n // 2], 2),
+        "avg": round(sum(s) / n, 2),
+        "p95": round(s[min(n - 1, int(n * 0.95))], 2),
+        "max": round(s[-1], 2),
+    }
+
+
+def _summarize_cpus(frames: list[dict[str, Any]], elf_syms: list[tuple[int, str]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    total = len(frames)
+    if total == 0:
+        return out
+    for ci, cname in enumerate(("CPU0", "CPU1", "CPU2")):
+        idle_n = 0
+        prio_le39_n = 0
+        hist: dict[tuple[str, str, int], int] = {}
+        for f in frames:
+            cpus = (f.get("rtos") or {}).get("cpus") or []
+            if ci >= len(cpus):
+                continue
+            c = cpus[ci]
+            if c.get("idle"):
+                idle_n += 1
+                continue
+            pc_hex = c.get("task_entry_pc", "0x0")
+            try:
+                pc_int = int(pc_hex, 16)
+            except ValueError:
+                pc_int = 0
+            prio = int(c.get("tcb_prio", 99))
+            if prio <= 39:
+                prio_le39_n += 1
+            sym = resolve_pc_symbol(pc_int, elf_syms)
+            key = (pc_hex, sym, prio)
+            hist[key] = hist.get(key, 0) + 1
+        top = [
+            {"pc": k[0], "symbol": k[1], "prio": k[2], "samples": cnt, "pct": round(cnt * 100.0 / total, 1)}
+            for k, cnt in sorted(hist.items(), key=lambda kv: -kv[1])[:6]
+        ]
+        out[cname] = {
+            "samples": total,
+            "idle_pct": round(idle_n * 100.0 / total, 1),
+            "busy_pct": round((total - idle_n) * 100.0 / total, 1),
+            "prio_le39_busy_pct": round(prio_le39_n * 100.0 / total, 1),
+            "top_tasks": top,
+        }
+    return out
+
+
+def analyze_blackbox_recording(ndjson_path: Path, *, elf_path: Path | None = None) -> dict[str, Any]:
+    """Offline forensic analyzer for blackbox_flight.ndjson (CPU occupancy, Layer0 timing, root-cause)."""
+    p = Path(ndjson_path)
+    if p.is_dir():
+        p = p / "blackbox_flight.ndjson"
+    if not p.is_file():
+        raise FileNotFoundError(f"Blackbox NDJSON not found: {p}")
+
+    frames: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            frames.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if not frames:
+        raise ValueError(f"No valid JSON frames found in {p}")
+
+    elf_syms = load_elf_symbols(elf_path)
+    transitions: list[dict[str, Any]] = []
+    prev_sig = None
+    for idx, f in enumerate(frames):
+        fs = f.get("filmsim") or {}
+        l0 = f.get("layer0") or {}
+        mn = f.get("menu") or {}
+        eu = f.get("ext_ui") or {}
+        sig = (
+            mn.get("page_hex"),
+            bool(eu.get("active")),
+            eu.get("view_name"),
+            fs.get("hdf_style_name", fs.get("hdf_style")),
+            fs.get("hdf_level"),
+            fs.get("wysiwyg_preview"),
+            l0.get("route_name"),
+        )
+        if sig != prev_sig:
+            transitions.append({
+                "frame": idx + 1,
+                "uptime_s": f.get("uptime_s", 0.0),
+                "page": sig[0],
+                "ext_active": sig[1],
+                "ext_view": sig[2],
+                "hdf_style": sig[3],
+                "hdf_level": sig[4],
+                "wysiwyg": sig[5],
+                "l0_route": sig[6],
+                "l0_grades": l0.get("grades", 0),
+            })
+            prev_sig = sig
+
+    # Identify active live-grading window (Layer0 active on LCD/EVF)
+    def _is_l0_active(fr: dict[str, Any]) -> bool:
+        l0_f = fr.get("layer0") or {}
+        return l0_f.get("active_route") in (0, 3) or l0_f.get("route_name") in ("LCD", "EVF")
+
+    active_frames = [f for f in frames if _is_l0_active(f)]
+    # Also isolate the trailing contiguous active segment (guards against dilution in long sessions)
+    tail_active: list[dict[str, Any]] = []
+    for f in reversed(frames):
+        if _is_l0_active(f):
+            tail_active.append(f)
+        elif tail_active:
+            break
+    tail_active.reverse()
+
+    focus_frames = tail_active if len(tail_active) >= 5 else (active_frames if len(active_frames) >= 3 else frames)
+    focus_dur_s = round(
+        max(0.0, float(focus_frames[-1].get("uptime_s", 0.0)) - float(focus_frames[0].get("uptime_s", 0.0))),
+        2,
+    )
+    poll_dts_ms = [
+        (frames[i]["host_ts"] - frames[i - 1]["host_ts"]) * 1000.0
+        for i in range(1, len(frames))
+        if frames[i].get("host_ts", 0) >= frames[i - 1].get("host_ts", 0)
+    ]
+
+    l0_hdf = [float((f.get("layer0") or {}).get("last_hdf_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("last_hdf_us") is not None]
+    l0_lut = [float((f.get("layer0") or {}).get("last_lut_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("last_lut_us") is not None]
+    l0_grn = [float((f.get("layer0") or {}).get("last_grain_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("last_grain_us") is not None]
+    l0_fr = [float((f.get("layer0") or {}).get("frame_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("frame_us") is not None]
+    l0_fps = [float((f.get("layer0") or {}).get("fps_milli", 0)) / 1000.0 for f in focus_frames if (f.get("layer0") or {}).get("fps_milli") is not None]
+
+    cpu_all = _summarize_cpus(frames, elf_syms)
+    cpu_active = _summarize_cpus(focus_frames, elf_syms)
+
+    # Automated root-cause classification
+    any_panic = any((f.get("panic") or {}).get("latched") or f.get("fxcrash_present") for f in frames)
+    any_err_nz = any((f.get("stock_err") or {}).get("err_nz") for f in frames)
+    any_wd_stall = any((f.get("watchdog") or {}).get("stalled_slots", 0) != 0 for f in frames)
+    max_hb_age = max(
+        (float(h["age_ms"]) for f in frames for h in (f.get("heartbeats") or [])
+         if h.get("busy") and h.get("stage", 0) != 0 and h.get("age_ms") is not None),
+        default=0.0,
+    )
+    max_frame_us = max(l0_fr, default=0.0)
+    cpu2_p39 = (cpu_active.get("CPU2") or {}).get("prio_le39_busy_pct", 0.0)
+    cpu1_p39 = (cpu_active.get("CPU1") or {}).get("prio_le39_busy_pct", 0.0)
+    top_c2 = ((cpu_active.get("CPU2") or {}).get("top_tasks") or [{}])[0]
+
+    if any_panic:
+        classification = "EL1_EXCEPTION_OR_PANIC"
+        summary = "EL1 synchronous/SError panic latch or non-empty FXCRASH buffer detected."
+    elif any_wd_stall or max_hb_age >= 1000.0:
+        classification = "HEARTBEAT_SINGLE_FRAME_STALL"
+        summary = f"Pipeline heartbeat stalled (max_age={max_hb_age:.1f}ms, wd_stalled={any_wd_stall})."
+    elif (cpu2_p39 >= 90.0 or cpu1_p39 >= 90.0) and focus_dur_s >= 5.0 and max_frame_us > 33333.0:
+        classification = "CPU_PRIO_STARVATION_WATCHDOG"
+        summary = (
+            f"CPU2 prio<=39 occupancy hit {cpu2_p39:.1f}% over {focus_dur_s:.1f}s "
+            f"(top task {top_c2.get('symbol','?')} @ prio={top_c2.get('prio','?')}), "
+            f"max_frame_us={max_frame_us:.0f}us (>33.3ms budget) — starves WTDG_C3 (prio 40)."
+        )
+    elif any_err_nz:
+        classification = "STOCK_FIRMWARE_ERROR"
+        summary = "Nikon stock error history (0xA03E04F44) became non-zero during recording."
+    else:
+        classification = "HEALTHY_NO_FAULT"
+        summary = f"No panic, stall, or priority starvation detected across {len(frames)} frames ({focus_dur_s:.1f}s active)."
+
+    return {
+        "file": str(p),
+        "build_id": frames[-1].get("build_id", "?"),
+        "frames_total": len(frames),
+        "active_grading_frames": len(active_frames),
+        "uptime_start_s": frames[0].get("uptime_s", 0.0),
+        "uptime_end_s": frames[-1].get("uptime_s", 0.0),
+        "active_window_s": focus_dur_s,
+        "poll_dt_ms": _stats_summary(poll_dts_ms),
+        "layer0_stats": {
+            "last_hdf_us": _stats_summary(l0_hdf),
+            "last_lut_us": _stats_summary(l0_lut),
+            "last_grain_us": _stats_summary(l0_grn),
+            "frame_us": _stats_summary(l0_fr),
+            "fps_hz": _stats_summary(l0_fps),
+        },
+        "cpu_overall": cpu_all,
+        "cpu_active_window": cpu_active,
+        "transitions": transitions,
+        "diagnosis": {
+            "classification": classification,
+            "summary": summary,
+            "max_busy_hb_age_ms": round(max_hb_age, 2),
+            "any_panic_or_fxcrash": any_panic,
+            "any_stock_err_nz": any_err_nz,
+            "any_watchdog_stall": any_wd_stall,
+        },
+    }

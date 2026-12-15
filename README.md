@@ -19,8 +19,8 @@
 
 | Module | Capability |
 |---|---|
-| [`z8_autotest.py`](z8_autotest.py) | 13-step sequential build-test orchestrator (`run`, `menu`, `deploy-and-test`, `inspect-ext-menu`, `ext-menu-test`, `blackbox-watch`, `sapp-status`, `capabilities`, `list-actions`), deterministic exit codes (`0/2/3/4/5`), `build_test_report.json` + `.md`. |
-| [`z8_blackbox.py`](z8_blackbox.py) | 25 Hz anti-sudden-power-off flight recorder covering all 12 diagnostic sources (including newly unlocked 3-core Nikon ITRON RTOS scheduler `0xA04983220` + EL1 exception frames `0xA04B6FB50`), per-frame `os.fsync()` to `blackbox_flight.ndjson`, `300 ms` pre-watchdog TCB stack dump (`emergency_pre_crash_dump.json`), and instant `CRASH_AUTOPSY_REPORT.md` on abrupt USB disconnect. |
+| [`z8_autotest.py`](z8_autotest.py) | 13-step sequential build-test orchestrator (`run` incl. `v67-stabperf-gate`, `soak-preview` with 8s anti-starvation brake, `analyze-blackbox` offline forensics, `menu`, `deploy-and-test`, `inspect-ext-menu`, `ext-menu-test`, `blackbox-watch`, `sapp-status`, `capabilities`, `list-actions`), deterministic exit codes (`0/2/3/4/5`), `build_test_report.json` + `.md`. |
+| [`z8_blackbox.py`](z8_blackbox.py) | 25 Hz anti-sudden-power-off flight recorder covering all 12 diagnostic sources (including 3-core Nikon ITRON RTOS scheduler `0xA04983220` + EL1 exception frames `0xA04B6FB50`, TCB/menu-cached fast Mode 1 fallback, and offline `analyze_blackbox_recording()` root-cause classifier + optional ELF symbol resolver), per-frame `os.fsync()` to `blackbox_flight.ndjson`, `300 ms` pre-watchdog TCB stack dump (`emergency_pre_crash_dump.json`), and instant `CRASH_AUTOPSY_REPORT.md` on abrupt USB disconnect. |
 | [`z8_ext_menu.py`](z8_ext_menu.py) | 4-layer zero-OCR localization for `Z8 Extensions (Page 0x05D5)` (`MENU_STACK` + `ExtUiCtx 'NFU1'` + `PhotoMenuCtx 'PMNU'` + odd-address-safe UTF-16LE widget slots `0xA032BD4A8` + `ExtCfgCtx 'NFC1'` `1,152 B` 7/7 IEEE CRC-32 validation), supporting Mode 2 zero-button traversal (`caps & 0x200`) and Mode 1 reactive read-only fallback. |
 | [`z8_ptp_control.py`](z8_ptp_control.py) | Full `0x1014/0x1015/0x1016` DeviceProp codec, LiveView/AF/Still (`0x9207`)/Movie (`0x920A/B`), USB media header/footer audit, `new_handles`-only auto-cleanup, and LIFO `CameraStateGuard`. |
 | [`z8_sapp_bridge.py`](z8_sapp_bridge.py) | Auto-discovers `ZFlashCli.exe`/`sapp` and `VID_1209&PID_0001` ports (Windows `winreg` / Linux `/dev/serial/by-id`), enforces `model == Z8` & `dev_extract == False`, and executes `revert -> check --upload -> install`. |
@@ -31,6 +31,8 @@
 python3 z8_autotest.py capabilities --json < /dev/null
 python3 z8_autotest.py inspect-ext-menu --json < /dev/null
 python3 z8_autotest.py run --suite daily-ops-full --non-interactive --out-dir runs/hil_full < /dev/null
+python3 z8_autotest.py soak-preview --duration 45 --af-interval 5 --out-dir runs/soak < /dev/null
+python3 z8_autotest.py analyze-blackbox --in runs/soak --json
 python3 z8_autotest.py menu   # interactive numbered checklist
 ```
 

@@ -92,11 +92,18 @@ python3 z8_autotest.py inspect-ext-menu --json < /dev/null
 # Traverse Z8 Extensions 7 views / 52+ rows (auto selects Mode 2 zero-button HIL or Mode 1 reactive)
 python3 z8_autotest.py ext-menu-test --mode auto --non-interactive --out-dir ./ext_out --json < /dev/null
 
-# Run full 13-step daily-ops build test (auto-cleans temporary test shots, restores camera state)
+# Run full 13-step daily-ops build test or V6.7 StabPerf regression gate (auto-cleans test shots & restores state)
 python3 z8_autotest.py run --suite daily-ops-full --non-interactive --out-dir ./run_out < /dev/null
+python3 z8_autotest.py run --suite v67-stabperf-gate --non-interactive --out-dir ./v67_gate_out < /dev/null
 
-# Standalone 25 Hz fsync blackbox watcher with 300 ms pre-watchdog stack dump
-python3 z8_autotest.py blackbox-watch --duration 30 --interval-ms 40 --out-dir ./bb_out < /dev/null
+# Continuous LiveView + HDF/Halation WYSIWYG soak with periodic AF and automatic 8s CPU-starvation emergency brake
+python3 z8_autotest.py soak-preview --duration 45 --af-interval 5 --out-dir ./soak_out < /dev/null
+
+# Standalone 25 Hz fsync blackbox watcher with 300 ms pre-watchdog stack dump & post-reboot forensics
+python3 z8_autotest.py blackbox-watch --duration 30 --interval-ms 40 --post-reboot-wait 20 --out-dir ./bb_out < /dev/null
+
+# Offline forensic analyzer for blackbox_flight.ndjson (3-core CPU occupancy, Layer0 percentiles, root-cause + optional ELF symbols)
+python3 z8_autotest.py analyze-blackbox --in ./bb_out --write-md ./bb_out/FORENSIC_SUMMARY.md --json
 
 # End-to-end SAPP transactional flash (revert -> check --upload -> install) + auto-boot detect + HIL suite
 python3 z8_autotest.py deploy-and-test --zplugin /path/to/plugin.zplugin --suite daily-ops-full --non-interactive --out-dir ./deploy_out < /dev/null
