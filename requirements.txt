@@ -1,0 +1,4 @@
+numpy>=1.24
+Pillow>=10.0
+pyusb>=1.2.1
+comtypes>=1.4; sys_platform == "win32"

@@ -1,0 +1,49 @@
+Nikon Z8 LiveDebug Multi-Screen (`SweetSourFox/nikon-z8-livedebug-multiscreen`)
+
+Project material in this repository (Python host tools, multi-screen capture
+compositor, EX 03.00 Top-LCD digital twin renderer, pure-Python 3D LUT grader,
+and documentation) is licensed under Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0), with
+the additional commercial photography, filmmaking, and camera diagnostic
+permission in `EXCEPTIONS.md`. See `LICENSE` for the unmodified Creative
+Commons license text.
+
+This license structure is intentionally synchronized with our companion
+repositories:
+  - https://github.com/SweetSourFox/fenestra-z8
+  - https://github.com/SweetSourFox/open-camera-color-studio
+
+Upstream Transport & Protocol Attributions:
+  - Base FXP2 read-only PTP host transport modules (`ptp_client.py`,
+    `ptp_contract.py`, `ptp_identity.py`, `ptp_pipe_protocol.py`,
+    `ptp_process.py`, `ptp_remote.py`, `ptp_rtos.py`, `ptp_transport.py`,
+    `ptp_usb.py`, `ptp_wpd.py`) are derived from and interoperate with:
+      * WonderLantern/Fenestra (https://github.com/WonderLantern/Fenestra)
+      * YCX81/fenestra-z8 (https://github.com/YCX81/fenestra-z8)
+    under the same CC BY-NC-SA 4.0 + EXCEPTIONS.md terms.
+  - Top Control Panel hardware SPI2 geometry (`EX 03.00` 144x168 Sharp Memory
+    LCD, 168 rows x 18 bytes = 3,024 B, rotated +90 deg CW to 168x144) and
+    `engine1548` display composition findings were informed by public research
+    from WonderLantern/z8-qemu & YCX81/z8-qemu (including RdWing's hardware
+    documentation). Zero QEMU source code is copied into this repository.
+
+Separately Licensed Optional Host Build Wrapper (`host_grader/`):
+  - `host_grader/z8_v66_host_grade.c` and `host_grader/build_host_grader.sh`
+    carry `SPDX-License-Identifier: GPL-3.0-only` because they are optional
+    source-only host wrappers designed to link locally against the C kernels
+    in `SweetSourFox/fenestra-z8`. They are outside the CC BY-NC-SA 4.0 and
+    `EXCEPTIONS.md` grant. Zero precompiled binaries are distributed in this
+    repository.
+
+Non-Affiliation & Zero Proprietary Assets:
+  - Existing copyright and attribution notices must be retained.
+  - This repository contains ZERO proprietary Nikon firmware binaries, ZERO
+    camera ROMs, ZERO vendor encryption keys, and ZERO copyrighted fonts.
+  - No rights to Nikon, RED, or Sharp firmware, trademarks, or third-party
+    materials are granted by this project. This project is not affiliated with
+    or endorsed by Nikon Corporation, RED Digital Cinema, or Sharp Corporation.
+
+The Creative Commons license text is dedicated to the public domain under CC0
+by Creative Commons, as stated in that text. The commercial photography and
+diagnostic permission in `EXCEPTIONS.md` is a separate grant by the applicable
+project rights holders.

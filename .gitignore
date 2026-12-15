@@ -1,0 +1,23 @@
+# Compiled optional host grader binaries (never commit compiled GPL artifacts)
+bin/
+
+# Python caches & generated COM bindings
+__pycache__/
+*.py[cod]
+*$py.class
+.comtypes_gen/
+.venv/
+venv/
+
+# Local diagnostic captures, raw DRAM/NV12 dumps & receipts
+test_runs/
+runs/
+*.nv12
+*.raw
+*.bin
+
+# OS & environment artifacts
+.env
+.env.*
+.DS_Store
+Thumbs.db
