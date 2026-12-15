@@ -31,6 +31,7 @@
 1. **后屏 (`1024×682`) 100% 屏幕级四层合成 (`z8_screen_capture.py`)**：
    - 直接从 EXPEED 7 DRAM 读取原厂 ISP NV12 画面，经过宿主侧 Layer0 调色（开箱即用纯 Python/NumPy `.cube` 四面体 3D LUT；编译可选 C 核后 `~37 ms` 实现 Bit-Exact LUT + V6.6 光学红晕 + 暗部颗粒 V2），再实时读取 `engine1548` OpenVG `YYUV` + `Alpha` 前台显存 (`0xA02E741F0`) 与实时 Q6 色彩矩阵 (`0xA02810D9E`)，按 `engine1548` 精确整数 Alpha 混合公式合成出与真机屏幕像素一致的画面。
    - **独创间隙对齐分带稀疏读取 + ABA 原子一致性校验**：按自动避开文字行的水平条带读取 8-bit `Alpha` 遮罩，紧邻只抓取非透明区域的 `YYUV` 显存块（后屏 OSD 流量直降 **~73–77%** 且 **0 像素损失**），并立即复核活跃条带 `Alpha` 一致性——即便 `P` 档实时测光在抓图瞬间发生快门跳变（如 `1/4 ↔ 1/5`），也会毫秒级重读该小块，彻底消灭跨帧字符撕裂。
+   - **全屏菜单页原生无损抓图（设定菜单 `0x297`、拍摄菜单 `0x19`、扩展菜单 `0x5D5` 等）**：自动识别高不透明全屏菜单（`opaque_alpha_pct >= 85%`）与暂停态视频层（`DISP cache Y == 0`），自动跳过陈旧 LiveView NV12 底图（消除左侧 5px 分割线与右侧 17px 滚动条留白处的残影串色，省时 ~13 秒），并对不透明条带自动启用 4 分片 `Alpha + YYUV` 哨兵 ABA 校验（可实时捕捉菜单光标滚动且再省 ~8 秒）。
    - **`--mode fast` 同样保留原生 1:1 锐利 OSD**：快速预览模式仅对平滑的 NV12 视频底图做抽行加速，矢量参数与图标始终保持全分辨率读取，杜绝细笔画锯齿。
 2. **120 Hz 电子取景器 EVF (`1280×960` 画布 / `1280×852` 视口) 满血直出**：
    - 支持 `--wait-evf` 自动监测眼传感器切换 (`0xA02810470 == 1`，`119.66–120.02 Hz`)，完整抓出取景器内全部矢量参数与实时硬件弹窗（如实测抓到的黄色 `⚠ HOT CARD` 存储卡高温警告），OSD 带宽狂省 **91.1%**（`217,564 B / 2,457,600 B`）。
@@ -38,8 +39,9 @@
 3. **肩屏 (`168×144` / `EX 03.00` `144×168` `3,024 B` SPI2) 官方规格数字孪生 (`z8_toplcd.py`)**：
    - 经 `EX 03.00` SPI2 协议与尼康官方 Z8 说明书 PNG (`336×288` = 精确 `2.000×`) 双重验证，确认物理肩屏为夏普 `144×168` Memory-in-Pixel 1-bit 单色屏（顺时针旋转 90° 安装为 `168×144` 黑底白字）。
    - 严格复刻 14 个官方信息分区、**5 根独立斜切电量白条 (`L..H`)** 以及**电池右侧双脚 USB-PD 充电插头标志**（通过单次 `80–85 B` 只读 OSD Alpha 探针实时判定充电状态），并同步导出未旋转的 `144×168` (`3,024 B`) 原始 `EX 03.00` SPI2 位平面文件。
-4. **EXPEED 7 内核级实时日志与状态显微镜 (`z8_livedebug.py telemetry`)**：
-   - 实时导出 ARM64 EL1 关键寄存器（`SCTLR_EL1`、`TTBR0/1`、`VBAR_EL1`、`CNTFRQ`）、当前菜单页栈、尼康系统错误史 (`err_nz`)、64 槽微秒级 `Flight Ring` 轨迹、Watchdog 心跳与 `Layer0` 分阶段耗时（`copy / lut / hdf / grain`）。
+4. **EXPEED 7 内核级实时状态与多环日志显微镜 (`z8_livedebug.py logs` / `logs --watch`)**：
+   - 完整解码可读版 ARM64 EL1 CPU/MMU 状态（`CurrentEL`、`DAIF` 中断屏蔽位、`TCR_EL1` 虚拟/物理地址位宽、`TTBR0/1`、`VBAR_EL1`、`MAIR_EL1`、24 MHz 运行时长）、完整多级 `MENU_STACK` 菜单面包屑路径、原子 `IoGate` (`0xA11640040`)、`NEON` 寄存器抗扰哨兵 (`0xA11640080`)、3 核 `SMP` 线程池与尼康 ITRON RTOS 真实任务号 `task_id`/`wake_sem`/`stack`、8 槽按核 `FxZ8Heartbeat` 心跳延迟、原厂错误历史 (`0xA03E04F44`)、看门狗与 4 KiB 内存黑匣子 `FXCRASH` 缓冲区 (`0xA11641940`)、64 槽 `Flight Ring` (`0xA11641000`) 以及 `LiveRuntime` 内存事件环（`stream.log [128]`、`crumbs [32]`、`vring [64]`）与 Wave5 硬件编码器镜像。
+   - 支持 `z8_livedebug.py logs --watch` 全只读实时增量事件流追踪（可配合 `--json` / `--out` 持续落盘 JSONL 调试日志）。
 5. **免刷驱动跨平台 USB 直连 (`ptp_transport.py`)**：
    - **Windows 原生**：直接走系统自带 WPD MTP 扩展（`comtypes`），**无需 Zadig 替换 WinUSB 驱动**，不影响任何原厂软件使用。
    - **WSL2 自动桥接**：免 UAC 自动拉起 Windows Python 3 走原生 WPD 通道（自动探测任意用户名下的 Python 3，也支持 `Z8_WIN_PYTHON` 环境变量指定）。
@@ -52,9 +54,9 @@
 ### 1. 后屏 (`1024×682`) 四层硬件合成管线
 `① 原厂 ISP NV12` → `② V6.6 Layer0 胶片调色` → `③ OpenVG 透明矢量 OSD（稀疏读取省 76.8% 带宽）` → `④ 100% 屏幕级最终画面`
 
-| 后屏 (`1024×682`) 四层合成拆解 |
-| :---: |
-| ![后屏四层合成管线拆解](docs/images/lcd-pipeline-4stage.png) |
+| 后屏 (`1024×682`) 四层合成拆解 | 全屏菜单真机直抓实测（`0x297 设定菜单`, `1024×682`, 纯黑分割线零串色 + `YYUV` 哨兵 ABA） |
+| :---: | :---: |
+| ![后屏四层合成管线拆解](docs/images/lcd-pipeline-4stage.png) | ![尼康 Z8 全屏菜单真机实抓](docs/images/lcd-menu-live-capture.png) |
 
 ### 2. 120 Hz 电子取景器 EVF (`1280×960`) 与实抓 `⚠ HOT CARD` 高温弹窗
 遮挡眼传感器切换至 `120.02 Hz` EVF 后，稀疏 OSD 读取狂省 **91.1%** USB 带宽，连相机临时弹出的黄色存储卡高温警告都能无损捕捉：
@@ -100,6 +102,12 @@ python3 z8_livedebug.py selftest-ro
 ### 3. 实时内核日志与三屏抓图命令
 
 ```bash
+# 实时内核状态与多环日志诊断面板（EL1 / SMP RTOS 任务号 / 8 槽心跳 / Flight Ring / LiveRuntime 事件环）
+python3 z8_livedebug.py logs --out runs/kernel_logs.json
+
+# 开启只读实时内核与菜单/事件增量流监听（按 Ctrl+C 结束，或加 --duration 秒数）
+python3 z8_livedebug.py logs --watch --interval 0.5 --out runs/live_stream.jsonl
+
 # 获取实时内核遥测、EL1 寄存器、64 槽 Flight Ring、OSD 与肩屏摘要
 python3 z8_livedebug.py telemetry --count 2 --out runs/telemetry.json
 

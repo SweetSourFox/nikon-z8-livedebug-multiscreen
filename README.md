@@ -35,14 +35,16 @@ Standard USB tethering tools (`libgphoto2`, Nikon NX Tether) only fetch low-reso
 1. **Display-Exact `engine1548` 4-Stage Rear LCD Capture (`1024×682`)**:
    - Reads the live EXPEED 7 ISP NV12 surface, applies Layer0 film grading (clean-room pure-Python `.cube` 3D LUT out of the box, or optional bit-exact C V6.6 LUT + Halation + NegGrain V2 in `~37 ms`), reads the live `engine1548` OpenVG `YYUV` + `Alpha` front bank (`0xA02E741F0`) and live Q6 color matrix (`0xA02810D9E`), and composites them with exact integer `engine1548` alpha math.
    - **Zero-Loss Gap-Snapped Band-Interleaved + ABA Atomic OSD Readout**: Reads the 8-bit `Alpha` mask in gap-snapped horizontal bands (never slicing HUD text lines mid-glyph), immediately fetches only non-transparent `YYUV` spans (cutting Rear LCD OSD USB traffic by **~73–77%** with **zero pixel loss**), and performs an ABA `Alpha` consistency re-check on active strips — automatically retrying if live Program AE changes a shutter/aperture digit (e.g., `1/4 ↔ 1/5`) mid-capture so `Alpha` and `YYUV` never tear.
+   - **Full-Screen Menu Capture (`0x297 Setup`, `0x19 Photo`, `0xFE Video`, `0x5D5`, etc.)**: Detects full-screen Menu OSD (`opaque_alpha_pct >= 85%`) and paused Layer0 (`DISP cache Y == 0`) to skip stale pre-menu LiveView NV12 reads (zero stale pixel bleed-through on the 5-px left rail divider or 17-px scrollbar margin, saving ~13 s) and switches opaque bands to fast 4-chunk `Alpha + YYUV` sentinel ABA verification (catching live menu cursor scrolling while saving ~8 s).
    - **Full 1:1 Vector OSD in Both `--mode full` and `--mode fast`**: `--mode fast` only subsamples the smooth photographic NV12 LiveView video layer while keeping the crisp 1-px OpenVG OSD typography at full native resolution.
 2. **Full 120 Hz OLED EVF Capture (`1280×960` Canvas / `1280×852` LiveView)**:
    - Automatically detects eye-sensor handoff (`0xA02810470 == 1`, `119.66–120.02 Hz`), captures the full `1280×960` EVF OSD including live hardware warnings (such as yellow `⚠ HOT CARD` overlays), and saves **91.1%** of EVF `YYUV` USB bandwidth (`217,564 B` vs `2,457,600 B`).
    - **Shared ISP Pool Standby Detection**: EXPEED 7 shares a single 6-slot ISP ring (`0xA1F5F9800..0xA1FEC3800`) between LCD (`1024×682`) and EVF (`1280×852`); symmetric standby guards prevent stride-corrupted captures whenever the inactive screen is blanked.
 3. **Top Control Panel (`168×144` / `EX 03.00` `144×168` `3,024 B` SPI2) Hardware-Exact Digital Twin**:
    - Reconstructs Nikon's official 14-zone white-on-black Z8 Top Control Panel directly from live read-only PTP (`0x1004/0x1005/0x1015`) + DRAM mirrors, including **5 discrete standalone slanted battery bars** (`L..H`), **live 2-prong USB Power Delivery plug detection** via a 1-chunk (`80–85 B`) read-only OSD Alpha probe, and bit-exact export of the unrotated `144×168` (`168 × 18 B = 3,024 B`) `EX 03.00` SPI2 bitplane.
-4. **Live RTOS / EL1 Kernel Telemetry & Flight Ring**:
-   - Captures ARM64 EL1 system registers (`SCTLR_EL1`, `TTBR0/1`, `VBAR_EL1`, `CNTFRQ`), active menu page stack, Nikon error history (`err_nz`), 64-slot microsecond `Flight Ring`, Watchdog health, `Layer0` per-stage microsecond breakdown (`copy / lut / hdf / grain`), and `XM6` DSP state.
+4. **Real-Time RTOS / EL1 Kernel State & Multi-Ring Log Diagnostics (`z8_livedebug.py logs` / `logs --watch`)**:
+   - Decodes human-readable ARM64 EL1 CPU/MMU state (`CurrentEL`, `DAIF` IRQ/FIQ masks, `TCR_EL1` VA/PA geometry, `TTBR0/1`, `VBAR_EL1`, `MAIR_EL1`, 24 MHz uptime), full multi-level `MENU_STACK` breadcrumb hierarchy, atomic `IoGate` (`0xA11640040`), `NEON` IRQ corruption sentinel (`0xA11640080`), 3-core `SMP` pool & live Nikon ITRON RTOS helper `task_id`/`wake_sem`/`stack`, 8-slot per-core `FxZ8Heartbeat` latencies, Nikon stock error log (`0xA03E04F44`), Watchdog & 4 KiB in-RAM `FXCRASH` buffer (`0xA11641940`), 64-slot `Flight Ring` (`0xA11641000`), and `LiveRuntime` in-RAM event rings (`stream.log [128]`, `crumbs [32]`, `vring [64]`) + Wave5 codec mirror.
+   - Supports live read-only delta streaming via `z8_livedebug.py logs --watch` (with optional `--json` / `--out` JSONL recording).
 5. **Zero-Driver-Swap Cross-Platform USB Transport**:
    - **Windows**: Native WPD MTP extensions (`comtypes`) — **zero Zadig / WinUSB driver replacement needed**.
    - **WSL2**: Automatic zero-UAC `WSL2 → Windows Native WPD` stdio bridge (`ptp_transport.py` auto-discovers Windows Python 3 without hardcoded paths, or override via `Z8_WIN_PYTHON`).
@@ -55,9 +57,9 @@ Standard USB tethering tools (`libgphoto2`, Nikon NX Tether) only fetch low-reso
 ### 1. Rear LCD (`1024×682`) 4-Stage `engine1548` Hardware Composition
 `① Raw ISP NV12` → `② V6.6 Layer0 Film Grade` → `③ OpenVG Transparent OSD (76.8% Sparse Bandwidth Saved)` → `④ 100% Display-Exact Screen`
 
-| Rear LCD (`1024×682`) 4-Stage Pipeline Breakdown |
-| :---: |
-| ![Rear LCD 4-Stage Pipeline Breakdown](docs/images/lcd-pipeline-4stage.png) |
+| Rear LCD (`1024×682`) 4-Stage Pipeline Breakdown | Live Full-Screen Menu Capture (`0x297 Setup Menu`, `1024×682`, Pure-Black Dividers & `YYUV`-Sentinel ABA) |
+| :---: | :---: |
+| ![Rear LCD 4-Stage Pipeline Breakdown](docs/images/lcd-pipeline-4stage.png) | ![Nikon Z8 Live Full-Screen Menu Capture](docs/images/lcd-menu-live-capture.png) |
 
 ### 2. Live 120 Hz EVF (`1280×960`) Capture & Real-Time `⚠ HOT CARD` Alert Proof
 With the eye sensor covered (`120.02 Hz`), Alpha-Guided Sparse Readout saves **91.1%** of EVF `YYUV` USB bandwidth while capturing every live hardware warning icon directly from EXPEED 7 OSD DRAM:
@@ -103,6 +105,12 @@ Expected: `"readonly_selftest_passed": true` (6 firmware FXP2 rejections + 3 hos
 ### 3. Capture Live Telemetry & Multi-Screen Output
 
 ```bash
+# Real-time Kernel State & Multi-Ring Log Diagnostics Dashboard (EL1, SMP RTOS tasks, Heartbeats, Flight Ring, LiveRuntime rings)
+python3 z8_livedebug.py logs --out runs/kernel_logs.json
+
+# Stream live read-only kernel/menu/event log deltas in real time (Ctrl+C or --duration to stop)
+python3 z8_livedebug.py logs --watch --interval 0.5 --out runs/live_stream.jsonl
+
 # Live kernel telemetry + EL1 regs + Flight Ring + Display OSD + Top-LCD summary
 python3 z8_livedebug.py telemetry --count 2 --out runs/telemetry.json
 

@@ -12,9 +12,12 @@ Transports (auto-selected):
 Subcommands:
   selftest-ro   Verify firmware rejects write/AT/shell/Linux-bridge/MMIO reads
                 and host contract blocks mutating standard PTP opcodes
-  telemetry     Read EL1 regs, active menu page, Nikon error log, Flight Ring,
-                Layer0/FilmSim/LUT/XM6/LivePhoto/S&Q states, active Display OSD
-                metadata & Top Shoulder LCD live shooting parameters
+  telemetry     Read EL1 regs, active menu stack, Nikon error log, Flight Ring,
+                SMP RTOS tasks, heartbeats, IoGate, NEON sentinel, Layer0/FilmSim/LUT/XM6/
+                LivePhoto/S&Q states, active Display OSD metadata & Top Shoulder LCD params
+  logs          Real-time kernel state & multi-ring log diagnostics (EL1, SMP RTOS tasks,
+                8-slot heartbeats, Flight Ring, FXCRASH, LiveRuntime stream.log/crumbs/vring)
+                with optional --watch live streaming tail
   grab-dram     Capture lossless DRAM visual ground truth (evidence / fast / roi / full)
   grab-screen   Capture 100% display-exact Rear LCD (1024x682 V6.6 Layer0 + OSD),
                 EVF (1280x960 / 1280x852), and Top Shoulder LCD (144x168 Live Twin)
@@ -79,12 +82,16 @@ ADDR_STANDBY_QUIESCE      = 0xA1171B050
 ADDR_REGISTRY_ROOT        = 0xA1171B080
 ADDR_NF_CTRL              = 0xA1171B090
 ADDR_LIVE_TWIN            = 0xA1171B100
+ADDR_LIVE_PAIR_Q          = 0xA1171B200
 ADDR_SQ_STATE             = 0xA1171B800
 V71R7_DRAM_ANCHOR_VA      = 0xA11640000
+V71R7_DRAM_IO_GATE_VA     = 0xA11640040
+V71R7_DRAM_NEON_SENTINEL_VA = 0xA11640080
 V71R7_DRAM_FLIGHT_RING_VA = 0xA11641000
 V71R7_DRAM_FLIGHT_HEAD_VA = 0xA11641800
 V71R7_DRAM_HEARTBEATS_VA  = 0xA11641808
 V71R7_DRAM_WATCHDOG_VA    = 0xA11641908
+V71R7_DRAM_FLIGHT_PRIV_VA = 0xA11641940
 
 MAGIC_CTRL    = 0x31464E5A  # "ZNF1"
 MAGIC_FXREG   = 0x47525846  # "FXRG"
@@ -97,6 +104,8 @@ MAGIC_FILMSIM = 0x46535231  # "FSR1"
 MAGIC_LIVERT  = 0x4C415231  # "LAR1"
 MAGIC_PB      = 0x50425549  # "PBUI"
 MAGIC_SQ      = 0x3151535A  # "ZSQ1"
+MAGIC_LIVE_TWIN   = 0x4E575754  # "TWWN"
+MAGIC_LIVE_PAIR_Q = 0x5152504C  # "LPRQ"
 
 SIZE_LAYER0   = 11512
 SIZE_LUTCORE  = 2816
@@ -148,6 +157,37 @@ BANK_STATE_NAMES = {
 LANG_NAMES = {0: "en", 1: "ja", 8: "zh-CN", 9: "zh-TW"}
 CONT_MODE_NAMES = {0: "S", 1: "CL", 2: "CH", 3: "C30", 4: "C120", 5: "C60", 6: "C15"}
 HDF_STYLE_NAMES = {0: "Standard", 1: "BlackMist", 2: "WhiteMist", 3: "RedHalation"}
+
+HB_SLOT_NAMES = {
+    0: "JPEG_LANE0", 1: "JPEG_LANE1", 2: "JPEG_HELPER1", 3: "JPEG_HELPER2",
+    4: "REAR_STEP", 5: "REAR_HELPER1", 6: "REAR_HELPER2", 7: "WORKER",
+}
+HB_STAGE_NAMES = {
+    0: "IDLE", 1: "JPEG_QUEUE_WAIT", 2: "JPEG_SMP_DISPATCH", 3: "JPEG_GRADE",
+    4: "JPEG_SMP_JOIN", 5: "JPEG_CACHE_MAINT", 6: "JPEG_ENCODE_STAGED",
+    7: "JPEG_ENCODE_STOCK", 8: "JPEG_XM6", 9: "REAR_COPY", 10: "REAR_GRADE",
+    11: "REAR_JOIN", 12: "WORKER_CARD_IO", 13: "WORKER_STEP",
+    14: "REAR_HDF_GRAIN", 15: "POOL_SUSPEND",
+}
+HB_CARD_AUX_NAMES = {
+    0: "NONE", 1: "CARD_DRIVE", 2: "CARD_OPEN", 3: "CARD_READ", 4: "CARD_WRITE",
+    5: "CARD_CLOSE", 6: "CARD_REMOVE", 7: "CARD_RENAME", 8: "DIR_OPEN",
+    9: "DIR_NEXT", 10: "DIR_CLOSE", 11: "CARD_CLEAN", 12: "CRASH_WRITE",
+}
+SMP_PHASE_NAMES = {
+    0: "DEAD", 1: "PARKED", 2: "QUEUED", 3: "ACTIVE", 4: "QUARANTINED", 5: "QUAR_DRAINED",
+}
+NEON_STATUS_NAMES = {0: "UNAVAILABLE", 1: "PASS", 2: "FAILED"}
+LIVE_EV_NAMES = {
+    1: "EV_PRESS", 2: "EV_ACCEPT", 3: "EV_SHORT", 4: "EV_IGNORED", 5: "EV_SOFT_CANCEL",
+    6: "EV_RELEASE", 7: "EV_C0", 8: "EV_POOL", 9: "EV_GEOMETRY", 10: "EV_ALLOC",
+    11: "EV_FREEZE", 12: "EV_FREEZE_FAIL", 13: "EV_MUX_BEGIN", 14: "EV_MUX_END",
+    15: "EV_WRITER", 16: "EV_READY", 17: "EV_ENC_ERR", 18: "EV_MUX_ABORT",
+    19: "EV_NOTREADY", 20: "EV_ICON", 21: "EV_MUX_STAGE", 22: "EV_DCIM", 23: "EV_UI",
+    24: "EV_FLAG", 25: "EV_MODE", 26: "EV_W5", 27: "EV_LOGSAVE", 28: "EV_VIEW",
+    29: "EV_PB", 30: "EV_AUDIO", 31: "EV_SHUTTER", 32: "EV_DIAG1", 33: "EV_DIAG2",
+    34: "EV_DIAG3", 40: "EV_RESUME", 41: "EV_WARM", 42: "EV_MUX_PAUSE",
+}
 
 PAGE_NAMES: dict[int, str] = {
     0: "取景 / LiveView",
@@ -256,6 +296,7 @@ def decode_menu_state(rm: ReadOnlyReader) -> dict[str, Any]:
     out: dict[str, Any] = {
         "page_id": 0, "page_hex": "0x0", "page_name": PAGE_NAMES[0],
         "selected": 0, "count": 0, "stack_depth": 0,
+        "breadcrumbs": [], "breadcrumb_trail": "0x0(取景 / LiveView)",
     }
     try:
         cur_view = rm.u64(ADDR_CURRENT_VIEW)
@@ -273,28 +314,255 @@ def decode_menu_state(rm: ReadOnlyReader) -> dict[str, Any]:
         out["stack_depth"] = count
         if not data:
             return out
-        page_ptr = to_raw_dram(rm.u64(data + (count - 1) * stride), 96)
-        if not page_ptr:
-            return out
-        pg = rm.read(page_ptr, 96)
-        identity = struct.unpack_from("<I", pg, 0)[0]
-        page_id = identity >> 16
-        raw_sel = struct.unpack_from("<H", pg, 50)[0] + struct.unpack_from("<H", pg, 88)[0]
-        desc_ptr = struct.unpack_from("<Q", pg, 80)[0]
-        desc_raw = to_raw_dram(desc_ptr, 64)
-        if not desc_raw and valid_read_addr(desc_ptr, 64):
-            desc_raw = desc_ptr
-        size = rm.u16(desc_raw + 32) if desc_raw else 0
-        out.update({
-            "page_id": page_id,
-            "page_hex": hex(page_id),
-            "page_name": PAGE_NAMES.get(page_id, f"Page {page_id:#x}"),
-            "selected": raw_sel,
-            "count": size,
-        })
+        max_lvls = min(count, 16)
+        breadcrumbs: list[dict[str, Any]] = []
+        for lvl in range(max_lvls):
+            page_ptr = to_raw_dram(rm.u64(data + lvl * stride), 96)
+            if not page_ptr:
+                continue
+            pg = rm.read(page_ptr, 96)
+            identity = struct.unpack_from("<I", pg, 0)[0]
+            page_id = identity >> 16
+            raw_sel = struct.unpack_from("<H", pg, 50)[0] + struct.unpack_from("<H", pg, 88)[0]
+            desc_ptr = struct.unpack_from("<Q", pg, 80)[0]
+            desc_raw = to_raw_dram(desc_ptr, 64)
+            if not desc_raw and valid_read_addr(desc_ptr, 64):
+                desc_raw = desc_ptr
+            size = rm.u16(desc_raw + 32) if desc_raw else 0
+            breadcrumbs.append({
+                "level": lvl,
+                "page_id": page_id,
+                "page_hex": hex(page_id),
+                "page_name": PAGE_NAMES.get(page_id, f"Page {page_id:#x}"),
+                "selected": raw_sel,
+                "count": size,
+            })
+        if breadcrumbs:
+            top = breadcrumbs[-1]
+            trail = " > ".join(
+                f"{b['page_hex']}({b['page_name']})[{b['selected']}/{b['count']}]"
+                if b["count"]
+                else f"{b['page_hex']}({b['page_name']})[{b['selected']}]"
+                for b in breadcrumbs
+            )
+            out.update({
+                "page_id": top["page_id"],
+                "page_hex": top["page_hex"],
+                "page_name": top["page_name"],
+                "selected": top["selected"],
+                "count": top["count"],
+                "breadcrumbs": breadcrumbs,
+                "breadcrumb_trail": trail,
+            })
     except Exception as exc:
         out["decode_error"] = str(exc)
     return out
+
+
+def decode_el1_arch_state(el1_regs: dict[str, str]) -> dict[str, Any]:
+    """Decode raw ARM64 EL1 system register hex values into human-readable CPU/MMU state."""
+    def _hex(name: str) -> int | None:
+        v = el1_regs.get(name)
+        if v is None:
+            return None
+        try:
+            return int(v, 16)
+        except Exception:
+            return None
+
+    out: dict[str, Any] = {}
+    cur_el = _hex("CurrentEL")
+    if cur_el is not None:
+        el = (cur_el >> 2) & 3
+        out["current_el"] = f"EL{el}"
+        out["current_el_num"] = el
+
+    daif = _hex("DAIF")
+    if daif is not None:
+        d_m = bool((daif >> 9) & 1)
+        a_m = bool((daif >> 8) & 1)
+        i_m = bool((daif >> 7) & 1)
+        f_m = bool((daif >> 6) & 1)
+        out["daif"] = {
+            "raw": hex(daif),
+            "D_debug_masked": d_m,
+            "A_serror_masked": a_m,
+            "I_irq_masked": i_m,
+            "F_fiq_masked": f_m,
+            "irq_enabled": not i_m,
+            "fiq_enabled": not f_m,
+        }
+
+    sctlr = _hex("SCTLR_EL1")
+    if sctlr is not None:
+        out["sctlr_el1"] = {
+            "raw": hex(sctlr),
+            "mmu_enabled": bool(sctlr & 1),
+            "dcache_enabled": bool(sctlr & (1 << 2)),
+            "icache_enabled": bool(sctlr & (1 << 12)),
+            "wxn": bool(sctlr & (1 << 19)),
+        }
+
+    tcr = _hex("TCR_EL1")
+    if tcr is not None:
+        t0sz = tcr & 0x3F
+        t1sz = (tcr >> 16) & 0x3F
+        tg0 = {0: "4KB", 1: "64KB", 2: "16KB"}.get((tcr >> 14) & 3, "?")
+        tg1 = {1: "16KB", 2: "4KB", 3: "64KB"}.get((tcr >> 30) & 3, "?")
+        ips = {0: 32, 1: 36, 2: 40, 3: 42, 4: 44, 5: 48, 6: 52}.get((tcr >> 32) & 7, 0)
+        out["tcr_el1"] = {
+            "raw": hex(tcr),
+            "t0sz": t0sz,
+            "t1sz": t1sz,
+            "va_bits_ttbr0": 64 - t0sz,
+            "va_bits_ttbr1": 64 - t1sz,
+            "tg0": tg0,
+            "tg1": tg1,
+            "ips_pa_bits": ips,
+        }
+
+    for k in ("TTBR0_EL1", "TTBR1_EL1", "VBAR_EL1", "MAIR_EL1", "TPIDRRO_EL0", "TPIDR_EL0", "MPIDR_EL1", "MIDR_EL1"):
+        if k in el1_regs:
+            out[k.lower()] = el1_regs[k]
+
+    cntfrq = _hex("CNTFRQ_EL0") or 0
+    cntpct = _hex("CNTPCT_EL0") or 0
+    uptime_s = round(cntpct / cntfrq, 3) if cntfrq > 0 else 0.0
+    h = int(uptime_s // 3600)
+    m = int((uptime_s % 3600) // 60)
+    s = uptime_s % 60.0
+    out["timer"] = {
+        "cntfrq_hz": cntfrq,
+        "cntpct_ticks": cntpct,
+        "uptime_s": round(uptime_s, 2),
+        "uptime_hms": f"{h:02d}:{m:02d}:{s:05.2f}",
+    }
+    return out
+
+
+def decode_heartbeats(rm: ReadOnlyReader, cntpct: int = 0, cntfrq: int = 0) -> dict[str, Any]:
+    """Decode all 8 per-core FxZ8Heartbeat slots at 0xA11641808 (8 x 32 B)."""
+    raw = rm.read(V71R7_DRAM_HEARTBEATS_VA, 8 * 32)
+    slots: list[dict[str, Any]] = []
+    active_cnt = 0
+    stalled_cnt = 0
+    for idx in range(8):
+        stage, cap_num, core, aux, enter_tick, progress_tick = struct.unpack_from("<4I2Q", raw, idx * 32)
+        busy = bool(enter_tick & (1 << 63))
+        enter_clean = enter_tick & ((1 << 63) - 1)
+        cpu = f"CPU{core - 1}" if 1 <= core <= 4 else "idle"
+        age_ms = None
+        if cntfrq > 0 and progress_tick > 0 and cntpct >= progress_tick:
+            age_ms = round((cntpct - progress_tick) * 1000.0 / cntfrq, 2)
+        stalled = bool(busy and stage != 0 and age_ms is not None and age_ms > 2000.0)
+        if busy or stage != 0:
+            active_cnt += 1
+        if stalled:
+            stalled_cnt += 1
+        row: dict[str, Any] = {
+            "slot": idx,
+            "name": HB_SLOT_NAMES.get(idx, f"SLOT_{idx}"),
+            "stage": stage,
+            "stage_name": HB_STAGE_NAMES.get(stage, f"STAGE_{stage}"),
+            "busy": busy,
+            "cap_num": cap_num,
+            "core": core,
+            "cpu": cpu,
+            "aux": aux,
+            "aux_name": HB_CARD_AUX_NAMES.get(aux, str(aux)) if idx == 7 else str(aux),
+            "enter_tick": enter_clean,
+            "progress_tick": progress_tick,
+            "age_ms": age_ms,
+            "stalled": stalled,
+        }
+        slots.append(row)
+    return {
+        "active_count": active_cnt,
+        "stalled_count": stalled_cnt,
+        "slots": slots,
+    }
+
+
+def decode_kernel_gates(rm: ReadOnlyReader) -> dict[str, Any]:
+    """Decode atomic FxZ8LutIoGate (0xA11640040) and V71r7NeonSentinelState (0xA11640080)."""
+    st = rm.u64(V71R7_DRAM_IO_GATE_VA)
+    io_gate = {
+        "raw": hex(st),
+        "epoch": st >> 32,
+        "open": bool(st & 1),
+        "stopped": bool(st & 0x80000000),
+        "early_off": bool(st & 0x04000000),
+        "frame_leases": (st & 0x78000000) >> 27,
+        "helper_jpeg_busy": bool(st & 0x01000000),
+        "helper_rear_busy": bool(st & 0x02000000),
+        "card_io_refs": (st & 0x00FFFFFE) >> 1,
+    }
+    ns_magic, ns_status, ns_runs, ns_fails, ns_ok, _ = struct.unpack(
+        "<6I", rm.read(V71R7_DRAM_NEON_SENTINEL_VA, 24)
+    )
+    neon_sentinel = {
+        "magic": hex(ns_magic),
+        "magic_ok": (ns_magic == MAGIC_ANCHOR),
+        "status_code": ns_status,
+        "status_name": NEON_STATUS_NAMES.get(ns_status, str(ns_status)),
+        "probe_runs": ns_runs,
+        "fail_count": ns_fails,
+        "probed_ok": ns_ok,
+    }
+    return {"io_gate": io_gate, "neon_sentinel": neon_sentinel}
+
+
+def decode_smp_pool(rm: ReadOnlyReader, lut_ptr: int) -> dict[str, Any]:
+    """Decode V71r7SmpPool & Nikon RTOS helper task IDs at LutCoreCtx + 1792 (compiler-verified)."""
+    smp_base = lut_ptr + 1792
+    hdr = rm.read(smp_base, 64)
+    (
+        magic, initialized, stopped, local_lock, jpeg_waiting, rear_preempted_cnt,
+        dispatches_jpeg, dispatches_rear, quarantine_cnt, caller_stripes, sync_yields,
+        hs0, hs1,
+    ) = struct.unpack_from("<13I", hdr, 0)
+    # 4 bytes alignment padding at +52..+55 before uint64_t generation at +56
+    generation = struct.unpack_from("<Q", hdr, 56)[0]
+    helpers_raw = rm.read(smp_base + 896, 2 * 64)
+    helpers: list[dict[str, Any]] = []
+    for h in range(2):
+        off = h * 64
+        phase_raw, core, slot, sent_st, task_id, wake_sem = struct.unpack_from("<4I2i", helpers_raw, off)
+        stack_raw, job_gen, job_ptr = struct.unpack_from("<3Q", helpers_raw, off + 24)
+        phase = phase_raw & 7
+        helpers.append({
+            "index": h,
+            "slot": slot,
+            "core": core,
+            "cpu": f"CPU{core - 1}" if 1 <= core <= 4 else str(core),
+            "phase": phase,
+            "phase_name": SMP_PHASE_NAMES.get(phase, str(phase)),
+            "phase_gen": phase_raw >> 3,
+            "sentinel_status": sent_st,
+            "sentinel": NEON_STATUS_NAMES.get(sent_st, str(sent_st)),
+            "rtos_task_id": task_id,
+            "rtos_wake_sem": wake_sem,
+            "stack_raw": hex(stack_raw),
+            "job_gen": job_gen,
+            "job_ptr": hex(job_ptr),
+            "stripes_done": hs0 if h == 0 else hs1,
+        })
+    return {
+        "magic": hex(magic),
+        "initialized": initialized,
+        "stopped": stopped,
+        "local_lock": local_lock,
+        "jpeg_waiting": jpeg_waiting,
+        "rear_preempted_cnt": rear_preempted_cnt,
+        "dispatches_jpeg": dispatches_jpeg,
+        "dispatches_rear": dispatches_rear,
+        "quarantine_cnt": quarantine_cnt,
+        "caller_stripes": caller_stripes,
+        "sync_yields": sync_yields,
+        "helper_stripes": [hs0, hs1],
+        "generation": generation,
+        "helpers": helpers,
+    }
 
 
 def decode_stock_errors(rm: ReadOnlyReader) -> dict[str, Any]:
@@ -491,7 +759,7 @@ def decode_layer0(rm: ReadOnlyReader, ptr: int) -> dict[str, Any]:
         "ctx_size": sz,
         "size_match": (sz == SIZE_LAYER0),
         "active_route": ar,
-        "route_name": "EVF" if ar == 3 else ("LCD" if ar == 0 else f"route_{ar}"),
+        "route_name": "EVF" if ar == 3 else ("LCD" if ar == 0 else ("PAUSED" if ar == 0xFFFFFFFF else f"route_{ar}")),
         "online": u32(132),
         "enabled": u32(136),
         "display_ready": u32(140),
@@ -558,6 +826,7 @@ def decode_lut_core(rm: ReadOnlyReader, ptr: int) -> dict[str, Any]:
     mid = rm.read(ptr + 1636, 212)
     path = cstr(mid[0:64])
     st = struct.unpack_from("<8I", mid, 1712 - 1636)
+    smp = decode_smp_pool(rm, ptr)
     return {
         "magic_ok": True,
         "active": active,
@@ -569,6 +838,7 @@ def decode_lut_core(rm: ReadOnlyReader, ptr: int) -> dict[str, Any]:
             "nv16_neon": st[2], "nv16_scalar": st[3], "nv16_xm6": st[4],
             "nv12_neon": st[5], "nv12_scalar": st[6],
         },
+        "smp": smp,
     }
 
 
@@ -678,10 +948,20 @@ def decode_flight_ring(rm: ReadOnlyReader, cntfrq: int = 0) -> dict[str, Any]:
         tick, ev, cf, seq, a, b, c, _ = struct.unpack_from("<QHHIIIII", ring, i * 32)
         if ev == 0 and seq == 0 and tick == 0:
             continue
+        core_id = cf & 0xF
+        cpu = f"CPU{core_id - 1}" if 1 <= core_id <= 4 else "?"
+        flags = [
+            name for bit, name in (
+                (0x10, "BURST_FALLBACK"),
+                (0x20, "DEADLINE"),
+                (0x40, "CONTENTION"),
+            ) if cf & bit
+        ]
         row: dict[str, Any] = {
             "slot": i, "seq": seq, "tick": tick, "event": ev,
             "event_name": FLIGHT_EVENT_NAMES.get(ev, f"EV_{ev}"),
-            "core_flags": hex(cf), "a": a, "b": b, "c": c,
+            "core_flags": hex(cf), "core": core_id, "cpu": cpu, "flags": flags,
+            "a": a, "b": b, "c": c,
         }
         if cntfrq > 0:
             row["boot_ms"] = round(tick * 1000.0 / cntfrq, 2)
@@ -689,6 +969,16 @@ def decode_flight_ring(rm: ReadOnlyReader, cntfrq: int = 0) -> dict[str, Any]:
     recs.sort(key=lambda r: (r["seq"], r["tick"]))
     wd = rm.read(V71R7_DRAM_WATCHDOG_VA, 32)
     wd_magic, wd_stalled, wd_dumps, wd_err, wd_tick = struct.unpack_from("<4IQ", wd, 0)
+
+    # Decode V71r7FlightPriv tail (0xA11641940 + 6432) and peek FXCRASH bounce buffer
+    priv_tail = rm.read(V71R7_DRAM_FLIGHT_PRIV_VA + 6432, 48)
+    ffirst, fpres, pmagic, sslot, sstage, sms, watt, wok, act, _ = struct.unpack("<2Q8I", priv_tail)
+    crash_head = rm.read(V71R7_DRAM_FLIGHT_PRIV_VA, 64)
+    has_crash = bool(crash_head and crash_head[0] != 0)
+    crash_report = ""
+    if has_crash:
+        crash_report = cstr(rm.read(V71R7_DRAM_FLIGHT_PRIV_VA, 4096))
+
     return {
         "head": head,
         "total_nonzero": len(recs),
@@ -698,7 +988,520 @@ def decode_flight_ring(rm: ReadOnlyReader, cntfrq: int = 0) -> dict[str, Any]:
             "magic": hex(wd_magic), "stalled_slots": wd_stalled,
             "dumps_written": wd_dumps, "last_err": wd_err, "last_dump_tick": wd_tick,
         },
+        "flight_priv": {
+            "magic": hex(pmagic),
+            "frozen_first": ffirst,
+            "frozen_present": fpres,
+            "stall_slot": sslot,
+            "stall_slot_name": HB_SLOT_NAMES.get(sslot, str(sslot)) if sms else "NONE",
+            "stall_stage": sstage,
+            "stall_stage_name": HB_STAGE_NAMES.get(sstage, str(sstage)),
+            "stall_ms": sms,
+            "write_attempts": watt,
+            "write_successes": wok,
+            "activity": act,
+            "has_crash_dump": has_crash,
+            "crash_report": crash_report,
+        },
     }
+
+
+def _decode_ev_ring(buf: bytes, head: int, cap: int, tail_n: int = 24) -> dict[str, Any]:
+    """Decode a LiveRuntime struct live_ev[cap] ring (<QIIQ = t_us, type, a, b)."""
+    valid: list[dict[str, Any]] = []
+    for i in range(cap):
+        t_us, ev_type, a, b = struct.unpack_from("<QIIQ", buf, i * 24)
+        if t_us == 0 and ev_type == 0:
+            continue
+        valid.append({
+            "slot": i,
+            "t_us": t_us,
+            "t_s": round(t_us / 1_000_000.0, 3),
+            "type": ev_type,
+            "type_name": LIVE_EV_NAMES.get(ev_type, f"EV_{ev_type}"),
+            "a": a,
+            "b": b,
+        })
+    valid.sort(key=lambda e: (e["t_us"], e["slot"]))
+    return {
+        "head": head,
+        "capacity": cap,
+        "total_valid": len(valid),
+        "recent": valid[-tail_n:],
+    }
+
+
+def decode_live_logs(rm: ReadOnlyReader, ptrs: dict[str, Any], tail_n: int = 24) -> dict[str, Any]:
+    """Decode LiveRuntime in-RAM event rings (stream.log, crumbs, vring), Wave5 mirror,
+    flip_obs, LIVE_TWIN, LIVE_PAIR_Q, and Z8NfPtp USB responder telemetry."""
+    out: dict[str, Any] = {}
+    lr = ptrs.get("live_rt", 0)
+    if valid_ram(lr, SIZE_LIVERT) and rm.u32(lr) == MAGIC_LIVERT:
+        s_head = rm.u32(lr + 13508)
+        s_buf = rm.read(lr + 13520, 128 * 24)
+        out["stream_log"] = _decode_ev_ring(s_buf, s_head, 128, tail_n=tail_n)
+
+        ls_head, ls_saves, ls_err, w5_lock = struct.unpack("<4I", rm.read(lr + 19272, 16))
+        ls_t = rm.u64(lr + 19296)
+        out["log_persist"] = {
+            "saved_head": ls_head, "saves": ls_saves, "err": ls_err,
+            "w5_close_lock": w5_lock, "saved_t_us": ls_t,
+        }
+
+        c_head = rm.u32(lr + 20072)
+        c_buf = rm.read(lr + 20080, 32 * 24)
+        out["crumbs"] = _decode_ev_ring(c_buf, c_head, 32, tail_n=tail_n)
+
+        v_head = rm.u32(lr + 22016)
+        v_buf = rm.read(lr + 22024, 64 * 24)
+        out["vring"] = _decode_ev_ring(v_buf, v_head, 64, tail_n=tail_n)
+
+        w5_raw = rm.read(lr + 20992, 40)
+        w5_m, w5_str, w5_busy, w5_rel, w5_cfail, w5_ho, w5_arena, w5_inst = struct.unpack("<6I2Q", w5_raw)
+        out["w5_mirror"] = {
+            "magic": hex(w5_m), "stream": w5_str, "busy": w5_busy,
+            "release_req": w5_rel, "close_failed": w5_cfail, "handoffs": w5_ho,
+            "arena": hex(w5_arena), "native_instance": hex(w5_inst),
+        }
+
+        fo_raw = rm.read(lr + 21248 + 336, 144)
+        out["flip_obs"] = {
+            "obs_seq": struct.unpack_from("<Q", fo_raw, 0)[0],
+            "flip_seq_head": struct.unpack_from("<Q", fo_raw, 48)[0],
+            "ring_count": struct.unpack_from("<I", fo_raw, 76)[0],
+            "flip_obs_count": struct.unpack_from("<I", fo_raw, 84)[0],
+            "interp_pushes": struct.unpack_from("<I", fo_raw, 88)[0],
+            "direct_nv12_ok": struct.unpack_from("<I", fo_raw, 92)[0],
+            "direct_nv12_retrig": struct.unpack_from("<I", fo_raw, 96)[0],
+            "async_harvests": struct.unpack_from("<I", fo_raw, 100)[0],
+            "last_w": struct.unpack_from("<I", fo_raw, 104)[0],
+            "last_h": struct.unpack_from("<I", fo_raw, 108)[0],
+            "flip_dt_us": struct.unpack_from("<I", fo_raw, 124)[0],
+        }
+
+    # LIVE_TWIN (0xA1171B100) & LIVE_PAIR_Q (0xA1171B200)
+    twin_raw = rm.read(ADDR_LIVE_TWIN, 56)
+    tw = struct.unpack_from("<10I2Q", twin_raw, 0)
+    out["live_twin"] = {
+        "magic": hex(tw[0]), "magic_ok": (tw[0] == MAGIC_LIVE_TWIN),
+        "state": tw[1], "epoch": tw[2], "floor": tw[3], "copies": tw[4],
+        "errors": tw[5], "timeouts": tw[6], "result": tw[7], "cleanup": tw[8],
+        "mov_bytes": tw[11],
+    }
+    pq_raw = rm.read(ADDR_LIVE_PAIR_Q, 32)
+    pq = struct.unpack("<8I", pq_raw)
+    out["live_pair_q"] = {
+        "magic": hex(pq[0]), "magic_ok": (pq[0] == MAGIC_LIVE_PAIR_Q),
+        "seq_next": pq[1], "copies": pq[2], "errors": pq[3],
+        "timeouts": pq[4], "pauses": pq[5], "last_rc": pq[6], "active": pq[7],
+    }
+
+    ptp_ptr = ptrs.get("nf_ptp", 0)
+    if valid_ram(ptp_ptr, 88) and rm.u32(ptp_ptr) == MAGIC_NPTP:
+        p_raw = rm.read(ptp_ptr, 88)
+        pf = struct.unpack("<12IQ6IQ", p_raw)
+        out["nf_ptp"] = {
+            "magic_ok": True,
+            "struct_bytes": pf[1],
+            "enabled": pf[2],
+            "generation": pf[3],
+            "session_sequence": pf[7],
+            "job": pf[8],
+            "request_id": pf[9],
+            "session": hex(pf[12]),
+            "response_bytes": pf[13],
+            "executions": pf[14],
+            "rejected": pf[15],
+            "discarded": pf[16],
+            "completion_generation": pf[17],
+            "completion_bytes": pf[18],
+            "backend_session": hex(pf[19]),
+        }
+    return out
+
+
+def format_logs_dashboard(report: dict[str, Any], tail_n: int = 16) -> str:
+    """Render a structured, terminal-friendly Nikon Z8 Kernel State & Log Diagnostics report."""
+    lines: list[str] = []
+    el1 = report.get("el1_arch") or {}
+    snap = report.get("snap") or {}
+    mn = snap.get("menu") or {}
+    l0 = snap.get("layer0") or {}
+    lc = snap.get("lut_core") or {}
+    smp = lc.get("smp") or {}
+    gates = report.get("kernel_gates") or {}
+    iog = gates.get("io_gate") or {}
+    neon = gates.get("neon_sentinel") or {}
+    hb = report.get("heartbeats") or {}
+    se = snap.get("stock_errors") or {}
+    fl = report.get("flight") or {}
+    wd = fl.get("watchdog") or {}
+    fp = fl.get("flight_priv") or {}
+    ll = report.get("live_logs") or {}
+    ptp = ll.get("nf_ptp") or {}
+    disp = report.get("display_osd") or {}
+    tmr = el1.get("timer") or {}
+    daif = el1.get("daif") or {}
+    tcr = el1.get("tcr_el1") or {}
+
+    lines.append("=" * 84)
+    lines.append(
+        f"NIKON Z8 REAL-TIME KERNEL & LOG DIAGNOSTICS  |  Build {snap.get('build_id', '?')}  |  "
+        f"Uptime {tmr.get('uptime_hms', '?')} ({tmr.get('uptime_s', 0)}s)"
+    )
+    lines.append("=" * 84)
+
+    # 1. EL1 / CPU & MMU
+    lines.append("[1] ARM64 EL1 CPU / MMU & USB FXP2 Responder")
+    lines.append(
+        f"    Level={el1.get('current_el', '?')}  "
+        f"IRQ={'ON' if daif.get('irq_enabled') else 'MASKED'}  "
+        f"FIQ={'ON' if daif.get('fiq_enabled') else 'MASKED'}  "
+        f"DAIF={daif.get('raw', '?')}  CNTFRQ={tmr.get('cntfrq_hz', 0)} Hz"
+    )
+    if tcr:
+        lines.append(
+            f"    TCR_EL1={tcr.get('raw')}  VA0={tcr.get('va_bits_ttbr0')}b({tcr.get('tg0')})  "
+            f"VA1={tcr.get('va_bits_ttbr1')}b({tcr.get('tg1')})  PA={tcr.get('ips_pa_bits')}b"
+        )
+    lines.append(
+        f"    TTBR0={el1.get('ttbr0_el1', '?')}  TTBR1={el1.get('ttbr1_el1', '?')}  "
+        f"VBAR={el1.get('vbar_el1', '?')}  MAIR={el1.get('mair_el1', '?')}"
+    )
+    if ptp:
+        lines.append(
+            f"    FXP2 Responder: session={ptp.get('session')} seq={ptp.get('session_sequence')} "
+            f"exec={ptp.get('executions')} rejected={ptp.get('rejected')} discarded={ptp.get('discarded')}"
+        )
+
+    # 2. UI / Menu Stack & Display
+    lines.append("")
+    lines.append("[2] UI / Menu Stack & Display Pipeline")
+    lines.append(
+        f"    Menu Stack (depth={mn.get('stack_depth', 0)}): {mn.get('breadcrumb_trail', '?')}"
+    )
+    lines.append(
+        f"    CurrentView={mn.get('current_view', '?')}  shooting_view={mn.get('is_shooting_view')}  "
+        f"StandbyQuiesce={snap.get('standby_quiesce', 0)}  Lang={(snap.get('lang') or {}).get('label', '?')}"
+    )
+    bank = disp.get("active_osd_bank") or {}
+    lines.append(
+        f"    Display={str(disp.get('active_unit', '?')).upper()} "
+        f"OSD={disp.get('osd_width')}x{disp.get('osd_height')} bank={bank.get('bank', '?')} "
+        f"(color={bank.get('color_hex', '?')}, alpha={bank.get('alpha_hex', '?')})"
+    )
+    if l0.get("magic_ok"):
+        lines.append(
+            f"    Layer0: route={l0.get('route_name')} ({hex(l0.get('active_route', 0))})  "
+            f"fps={round((l0.get('fps_milli', 0) or 0) / 1000.0, 2)}Hz  "
+            f"frame={l0.get('frame_us')}us (cp={l0.get('last_copy_us')}, lut={l0.get('last_lut_us')}, "
+            f"hdf={l0.get('last_hdf_us')}, grn={l0.get('last_grain_us')})  "
+            f"grades={l0.get('grades')} sub={l0.get('disp_substituted')} errs={l0.get('errors')}"
+        )
+
+    # 3. Kernel Gates, NEON Sentinel & 3-Core SMP RTOS Tasks + Heartbeats
+    lines.append("")
+    lines.append("[3] Kernel I/O Gate, NEON Sentinel, 3-Core SMP RTOS Tasks & 8-Slot Heartbeats")
+    lines.append(
+        f"    IoGate (0xA11640040): {'OPEN' if iog.get('open') else 'CLOSED'} epoch={iog.get('epoch')} "
+        f"frame_leases={iog.get('frame_leases')} card_io_refs={iog.get('card_io_refs')} "
+        f"helpers_busy=(jpeg:{int(bool(iog.get('helper_jpeg_busy')))}, rear:{int(bool(iog.get('helper_rear_busy')))}) "
+        f"stopped={int(bool(iog.get('stopped')))} early_off={int(bool(iog.get('early_off')))}"
+    )
+    lines.append(
+        f"    NEON Sentinel (0xA11640080): {neon.get('status_name', '?')} "
+        f"(runs={neon.get('probe_runs', 0)}, ok={neon.get('probed_ok', 0)}, fails={neon.get('fail_count', 0)})"
+    )
+    if smp:
+        lines.append(
+            f"    SMP Pool: init={smp.get('initialized')} gen={smp.get('generation')} "
+            f"disp_rear={smp.get('dispatches_rear')} disp_jpeg={smp.get('dispatches_jpeg')} "
+            f"preempt={smp.get('rear_preempted_cnt')} quar={smp.get('quarantine_cnt')} "
+            f"caller_stripes={smp.get('caller_stripes')} yields={smp.get('sync_yields')}"
+        )
+        for h in smp.get("helpers") or []:
+            lines.append(
+                f"      Helper[{h['index']}] {h['cpu']}  RTOS task_id={h['rtos_task_id']}  "
+                f"wake_sem={h['rtos_wake_sem']}  phase={h['phase_name']}(gen={h['phase_gen']})  "
+                f"NEON={h['sentinel']}  stripes={h['stripes_done']}  stack={h['stack_raw']}"
+            )
+    lines.append(
+        f"    Heartbeats (0xA11641808): active={hb.get('active_count', 0)}/8  stalled={hb.get('stalled_count', 0)}"
+    )
+    for s in hb.get("slots") or []:
+        age_str = f"{s['age_ms']:.1f}ms" if s["age_ms"] is not None else "-"
+        tag = "STALLED!" if s["stalled"] else ("BUSY" if s["busy"] else "idle")
+        lines.append(
+            f"      [{s['slot']}] {s['name']:<13s} {s['cpu']:<4s} {tag:<5s} "
+            f"stage={s['stage_name']:<18s} cap={s['cap_num']:<4d} aux={s['aux_name']:<11s} age={age_str}"
+        )
+
+    # 4. Stock Errors, Watchdog & Black-Box Crash Buffer
+    lines.append("")
+    lines.append("[4] Stock Nikon Error History, Watchdog & Black-Box Crash Buffer")
+    lines.append(
+        f"    Stock ErrLog (0xA03E04F44, 160B): err_nz={se.get('err_nz')}  "
+        f"nonzero_words={len(se.get('nonzero_words') or [])}"
+    )
+    lines.append(
+        f"    Watchdog (0xA11641908): stalled_slots={wd.get('stalled_slots', 0)}  "
+        f"dumps_written={wd.get('dumps_written', 0)}  last_err={wd.get('last_err', 0)}  "
+        f"activity={fp.get('activity', 0)}"
+    )
+    lines.append(
+        f"    FXCRASH Buffer (0xA11641940): {'PRESENT' if fp.get('has_crash_dump') else 'CLEAN (empty)'}  "
+        f"writes={fp.get('write_successes', 0)}/{fp.get('write_attempts', 0)}  "
+        f"last_stall={fp.get('stall_slot_name', 'NONE')}/{fp.get('stall_stage_name', 'IDLE')}({fp.get('stall_ms', 0)}ms)"
+    )
+    if fp.get("has_crash_dump") and fp.get("crash_report"):
+        for cl in fp["crash_report"].splitlines()[:12]:
+            lines.append(f"      | {cl}")
+
+    # 5. Flight Recorder Ring
+    lines.append("")
+    f_recs = (fl.get("all_records") or [])[-tail_n:]
+    lines.append(
+        f"[5] Black-Box Flight Recorder Ring (0xA11641000, head={fl.get('head', 0)}, "
+        f"showing {len(f_recs)}/{fl.get('total_nonzero', 0)})"
+    )
+    if not f_recs:
+        lines.append("    (no records)")
+    for r in f_recs:
+        t_str = f"+{r['boot_ms'] / 1000.0:9.3f}s" if "boot_ms" in r else f"tick={r['tick']}"
+        fl_str = f" [{','.join(r['flags'])}]" if r.get("flags") else ""
+        lines.append(
+            f"    #{r['seq']:<5d} {t_str}  {r.get('cpu', '?'):<4s}  {r['event_name']:<22s} "
+            f"a={r['a']:#x} b={r['b']:#x} c={r['c']:#x}{fl_str}"
+        )
+
+    # 6. LiveRuntime In-RAM Event Rings & Wave5 Codec
+    lines.append("")
+    lines.append("[6] LiveRuntime In-RAM Event Rings, Wave5 Codec & Dual-Card Queues")
+    w5 = ll.get("w5_mirror") or {}
+    fo = ll.get("flip_obs") or {}
+    tw = ll.get("live_twin") or {}
+    pq = ll.get("live_pair_q") or {}
+    lp = ll.get("log_persist") or {}
+    if w5:
+        lines.append(
+            f"    Wave5 Mirror: stream={w5.get('stream')} busy={w5.get('busy')} "
+            f"handoffs={w5.get('handoffs')} close_fail={w5.get('close_failed')} "
+            f"arena={w5.get('arena')} inst={w5.get('native_instance')}"
+        )
+    if fo:
+        lines.append(
+            f"    FlipObs: obs={fo.get('flip_obs_count')} seq_head={fo.get('flip_seq_head')} "
+            f"nv12_ok={fo.get('direct_nv12_ok')} retrig={fo.get('direct_nv12_retrig')} "
+            f"async={fo.get('async_harvests')} geo={fo.get('last_w')}x{fo.get('last_h')} dt={fo.get('flip_dt_us')}us"
+        )
+    if lp:
+        lines.append(
+            f"    LogPersist: saved_head={lp.get('saved_head')} saves={lp.get('saves')} err={lp.get('err')} | "
+            f"Twin(ok={tw.get('magic_ok')}, st={tw.get('state')}, cp={tw.get('copies')}, err={tw.get('errors')}) | "
+            f"PairQ(ok={pq.get('magic_ok')}, act={pq.get('active')}, cp={pq.get('copies')}, err={pq.get('errors')})"
+        )
+
+    for label, key in (
+        ("stream.log [128]", "stream_log"),
+        ("crumbs [32]", "crumbs"),
+        ("vring [64] (View/PB)", "vring"),
+    ):
+        ring_d = ll.get(key) or {}
+        evs = (ring_d.get("recent") or [])[-tail_n:]
+        lines.append(
+            f"    --- {label}: head={ring_d.get('head', 0)}, showing {len(evs)}/{ring_d.get('total_valid', 0)} ---"
+        )
+        if not evs:
+            lines.append("      (empty)")
+        for ev in evs:
+            lines.append(
+                f"      +{ev['t_s']:9.3f}s  {ev['type_name']:<16s}  a={ev['a']:#x}  b={ev['b']:#x}"
+            )
+
+    lines.append("=" * 84)
+    return "\n".join(lines)
+
+
+def run_logs_watch(
+    rm: ReadOnlyReader,
+    ptrs: dict[str, Any],
+    *,
+    interval: float = 0.5,
+    duration: float = 0.0,
+    as_json: bool = False,
+    out_path: Path | None = None,
+) -> int:
+    """Real-time read-only streaming kernel & multi-ring log watcher."""
+    el1_regs = rm.debug.registers()
+    cntfrq = int(el1_regs.get("CNTFRQ_EL0", "0x0"), 16)
+    lr = ptrs.get("live_rt", 0)
+    has_lr = bool(valid_ram(lr, SIZE_LIVERT) and rm.u32(lr) == MAGIC_LIVERT)
+
+    # Seed baseline cursors so we only stream new delta events after initial banner
+    fl0 = decode_flight_ring(rm, cntfrq=cntfrq)
+    seen_flight_seq = max((r["seq"] for r in fl0["all_records"]), default=0)
+
+    seen_s_head = rm.u32(lr + 13508) if has_lr else 0
+    seen_c_head = rm.u32(lr + 20072) if has_lr else 0
+    seen_v_head = rm.u32(lr + 22016) if has_lr else 0
+    seen_s_keys: set[tuple[int, int, int, int]] = set()
+    seen_c_keys: set[tuple[int, int, int, int]] = set()
+    seen_v_keys: set[tuple[int, int, int, int]] = set()
+    if has_lr:
+        for e in _decode_ev_ring(rm.read(lr + 13520, 128 * 24), seen_s_head, 128, tail_n=128)["recent"]:
+            seen_s_keys.add((e["t_us"], e["type"], e["a"], e["b"]))
+        for e in _decode_ev_ring(rm.read(lr + 20080, 32 * 24), seen_c_head, 32, tail_n=32)["recent"]:
+            seen_c_keys.add((e["t_us"], e["type"], e["a"], e["b"]))
+        for e in _decode_ev_ring(rm.read(lr + 22024, 64 * 24), seen_v_head, 64, tail_n=64)["recent"]:
+            seen_v_keys.add((e["t_us"], e["type"], e["a"], e["b"]))
+
+    mn0 = decode_menu_state(rm)
+    last_trail = mn0.get("breadcrumb_trail", "")
+    last_panel = rm.u32(ADDR_PANEL_BANK_L0)
+    last_quiesce = rm.u32(ADDR_STANDBY_QUIESCE)
+    last_iog = rm.u64(V71R7_DRAM_IO_GATE_VA)
+    last_err_nz = decode_stock_errors(rm)["err_nz"]
+    hb0 = decode_heartbeats(rm, cntpct=int(el1_regs.get("CNTPCT_EL0", "0x0"), 16), cntfrq=cntfrq)
+    last_hb_sig = [(s["stage"], s["busy"], s["stalled"]) for s in hb0["slots"]]
+
+    out_fh = None
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_fh = out_path.open("a", encoding="utf-8")
+
+    def _emit(kind: str, summary: str, payload: dict[str, Any]) -> None:
+        ts_str = time.strftime("%H:%M:%S")
+        rec = {"ts": round(time.time(), 3), "kind": kind, "summary": summary, "data": payload}
+        if as_json:
+            print(json.dumps(rec, ensure_ascii=False), flush=True)
+        else:
+            print(f"[{ts_str}] [{kind:<10s}] {summary}", flush=True)
+        if out_fh is not None:
+            out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            out_fh.flush()
+
+    _emit(
+        "WATCH_INIT",
+        f"menu={last_trail} display={'EVF' if last_panel == 1 else 'LCD'} "
+        f"flight_seq={seen_flight_seq} stream_head={seen_s_head} vhead={seen_v_head} err_nz={last_err_nz}",
+        {
+            "menu": mn0,
+            "display": "EVF" if last_panel == 1 else "LCD",
+            "flight_seq": seen_flight_seq,
+            "stream_log_head": seen_s_head,
+            "crumb_head": seen_c_head,
+            "vhead": seen_v_head,
+            "err_nz": last_err_nz,
+        },
+    )
+
+    t0 = time.monotonic()
+    polls = 0
+    try:
+        while True:
+            if duration > 0 and (time.monotonic() - t0) >= duration:
+                break
+            time.sleep(max(0.1, interval))
+            polls += 1
+
+            # 1. Menu / Display / Quiesce / IoGate / Stock Error deltas
+            mn = decode_menu_state(rm)
+            trail = mn.get("breadcrumb_trail", "")
+            if trail != last_trail:
+                _emit("MENU", f"{last_trail}  ==>  {trail}", mn)
+                last_trail = trail
+
+            panel = rm.u32(ADDR_PANEL_BANK_L0)
+            if panel != last_panel:
+                _emit("DISPLAY", f"Active display switched -> {'EVF' if panel == 1 else 'LCD'}", {"panel_bank_l0": panel})
+                last_panel = panel
+
+            quiesce = rm.u32(ADDR_STANDBY_QUIESCE)
+            if quiesce != last_quiesce:
+                _emit("POWER", f"standby_quiesce: {last_quiesce} -> {quiesce}", {"standby_quiesce": quiesce})
+                last_quiesce = quiesce
+
+            iog = rm.u64(V71R7_DRAM_IO_GATE_VA)
+            if (iog & 0xFFFFFFFF00000001) != (last_iog & 0xFFFFFFFF00000001):
+                _emit(
+                    "IO_GATE",
+                    f"epoch={iog >> 32} open={bool(iog & 1)} raw={hex(iog)}",
+                    {"raw": hex(iog), "epoch": iog >> 32, "open": bool(iog & 1)},
+                )
+                last_iog = iog
+
+            se = decode_stock_errors(rm)
+            if se["err_nz"] != last_err_nz:
+                _emit("STOCK_ERR", f"err_nz changed -> {se['err_nz']} ({len(se['nonzero_words'])} words)", se)
+                last_err_nz = se["err_nz"]
+
+            # 2. Heartbeat transitions / stall alerts
+            regs_now = rm.debug.registers()
+            cntpct_now = int(regs_now.get("CNTPCT_EL0", "0x0"), 16)
+            hb = decode_heartbeats(rm, cntpct=cntpct_now, cntfrq=cntfrq)
+            hb_sig = [(s["stage"], s["busy"], s["stalled"]) for s in hb["slots"]]
+            if hb_sig != last_hb_sig:
+                for idx, (cur, prev) in enumerate(zip(hb_sig, last_hb_sig)):
+                    if cur != prev:
+                        s = hb["slots"][idx]
+                        _emit(
+                            "HEARTBEAT",
+                            f"{s['name']} {s['cpu']} stage={s['stage_name']} busy={s['busy']} stalled={s['stalled']} age={s['age_ms']}ms",
+                            s,
+                        )
+                last_hb_sig = hb_sig
+
+            # 3. Flight Ring deltas
+            fl_head = rm.u64(V71R7_DRAM_FLIGHT_HEAD_VA)
+            if fl_head != fl0["head"]:
+                fl = decode_flight_ring(rm, cntfrq=cntfrq)
+                fl0 = fl
+                for r in fl["all_records"]:
+                    if r["seq"] > seen_flight_seq:
+                        seen_flight_seq = r["seq"]
+                        _emit(
+                            "FLIGHT",
+                            f"#{r['seq']} {r.get('cpu', '?')} {r['event_name']} a={r['a']:#x} b={r['b']:#x} c={r['c']:#x}",
+                            r,
+                        )
+
+            # 4. LiveRuntime ring deltas (only fetch full ring when its atomic head moved!)
+            if has_lr:
+                s_h = rm.u32(lr + 13508)
+                if s_h != seen_s_head:
+                    seen_s_head = s_h
+                    for e in _decode_ev_ring(rm.read(lr + 13520, 128 * 24), s_h, 128, tail_n=128)["recent"]:
+                        k = (e["t_us"], e["type"], e["a"], e["b"])
+                        if k not in seen_s_keys:
+                            seen_s_keys.add(k)
+                            _emit("STREAM_LOG", f"+{e['t_s']:.3f}s {e['type_name']} a={e['a']:#x} b={e['b']:#x}", e)
+                c_h = rm.u32(lr + 20072)
+                if c_h != seen_c_head:
+                    seen_c_head = c_h
+                    for e in _decode_ev_ring(rm.read(lr + 20080, 32 * 24), c_h, 32, tail_n=32)["recent"]:
+                        k = (e["t_us"], e["type"], e["a"], e["b"])
+                        if k not in seen_c_keys:
+                            seen_c_keys.add(k)
+                            _emit("CRUMB", f"+{e['t_s']:.3f}s {e['type_name']} a={e['a']:#x} b={e['b']:#x}", e)
+                v_h = rm.u32(lr + 22016)
+                if v_h != seen_v_head:
+                    seen_v_head = v_h
+                    for e in _decode_ev_ring(rm.read(lr + 22024, 64 * 24), v_h, 64, tail_n=64)["recent"]:
+                        k = (e["t_us"], e["type"], e["a"], e["b"])
+                        if k not in seen_v_keys:
+                            seen_v_keys.add(k)
+                            _emit("VRING", f"+{e['t_s']:.3f}s {e['type_name']} a={e['a']:#x} b={e['b']:#x}", e)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _emit(
+            "WATCH_DONE",
+            f"stopped cleanly after {round(time.monotonic() - t0, 2)}s ({polls} polls, err_nz={last_err_nz})",
+            {"elapsed_s": round(time.monotonic() - t0, 2), "polls": polls, "err_nz": last_err_nz},
+        )
+        if out_fh is not None:
+            out_fh.close()
+    return 0
 
 
 # ============================================================================
@@ -1235,6 +2038,17 @@ def main() -> int:
     p_tel.add_argument("--interval", type=float, default=0.5)
     p_tel.add_argument("--out", type=Path, default=None)
 
+    p_logs = sub.add_parser(
+        "logs",
+        help="Real-time kernel state & multi-ring log diagnostics (dashboard snapshot or --watch live tail)",
+    )
+    p_logs.add_argument("--watch", action="store_true", help="Continuously stream read-only delta kernel/log events")
+    p_logs.add_argument("--interval", type=float, default=0.5, help="Poll interval in seconds for --watch (default 0.5)")
+    p_logs.add_argument("--duration", type=float, default=0.0, help="Optional max seconds for --watch (0 = until Ctrl+C)")
+    p_logs.add_argument("--tail", type=int, default=16, help="Recent entries to print per log ring (default 16)")
+    p_logs.add_argument("--json", action="store_true", help="Emit JSON (or JSONL lines in --watch mode)")
+    p_logs.add_argument("--out", type=Path, default=None, help="Save JSON snapshot (or JSONL stream in --watch mode)")
+
     p_grab = sub.add_parser("grab-dram", help="Dump lossless DRAM framebuffer ground truth over USB-C FXP2")
     p_grab.add_argument("--out-dir", type=Path, required=True)
     p_grab.add_argument("--source", choices=("auto", "graded", "stock", "both"), default="auto")
@@ -1360,6 +2174,10 @@ def main() -> int:
                     time.sleep(args.interval)
 
             flight = decode_flight_ring(rm, cntfrq=cntfrq)
+            el1_arch = decode_el1_arch_state(el1_regs)
+            kernel_gates = decode_kernel_gates(rm)
+            heartbeats = decode_heartbeats(rm, cntpct=cntpct, cntfrq=cntfrq)
+            live_logs = decode_live_logs(rm, ptrs, tail_n=16)
             display_osd = read_display_osd_state(rm)
             toplcd = read_toplcd_state(transport, rm=rm, snap=snaps[-1] if snaps else None)
             print(
@@ -1376,7 +2194,7 @@ def main() -> int:
                 flush=True,
             )
             report = {
-                "schema": "z8-realcam-livedebug/v1",
+                "schema": "z8-realcam-livedebug/v2",
                 "transport_mode": transport_mode,
                 "transport_identity": transport_ident,
                 "hello": hello,
@@ -1387,12 +2205,16 @@ def main() -> int:
                     "executions": st_words[5], "rejected": st_words[6], "ctrl_magic": hex(st_words[7]),
                 } if st_words else st_raw.hex(),
                 "el1_registers": el1_regs,
+                "el1_arch": el1_arch,
                 "uptime_s": uptime_s,
                 "ptrs": {k: (hex(v) if isinstance(v, int) else v) for k, v in ptrs.items()},
+                "kernel_gates": kernel_gates,
+                "heartbeats": heartbeats,
                 "surfaces": surfaces,
                 "display_osd": display_osd,
                 "toplcd": toplcd,
                 "flight": flight,
+                "live_logs": live_logs,
                 "snaps": snaps,
             }
             if args.out:
@@ -1401,6 +2223,46 @@ def main() -> int:
                 print(f"SAVED TELEMETRY: {args.out}")
             else:
                 print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "logs":
+            ptrs = resolve_nf_ptrs(rm)
+            if args.watch:
+                return run_logs_watch(
+                    rm,
+                    ptrs,
+                    interval=args.interval,
+                    duration=args.duration,
+                    as_json=args.json,
+                    out_path=args.out,
+                )
+            el1_regs = rm.debug.registers()
+            cntpct = int(el1_regs.get("CNTPCT_EL0", "0x0"), 16)
+            cntfrq = int(el1_regs.get("CNTFRQ_EL0", "0x0"), 16)
+            snap = take_telemetry_snapshot(rm, ptrs, idx=0)
+            report = {
+                "schema": "z8-realcam-kernel-logs/v1",
+                "transport_mode": transport_mode,
+                "transport_identity": transport_ident,
+                "el1_registers": el1_regs,
+                "el1_arch": decode_el1_arch_state(el1_regs),
+                "ptrs": {k: (hex(v) if isinstance(v, int) else v) for k, v in ptrs.items()},
+                "kernel_gates": decode_kernel_gates(rm),
+                "heartbeats": decode_heartbeats(rm, cntpct=cntpct, cntfrq=cntfrq),
+                "display_osd": read_display_osd_state(rm),
+                "flight": decode_flight_ring(rm, cntfrq=cntfrq),
+                "live_logs": decode_live_logs(rm, ptrs, tail_n=max(24, args.tail)),
+                "snap": snap,
+            }
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            if args.json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                print(format_logs_dashboard(report, tail_n=args.tail))
+                if args.out:
+                    print(f"SAVED KERNEL LOG REPORT: {args.out}")
             return 0
 
         if args.cmd == "grab-screen":

@@ -411,20 +411,74 @@ def read_osd_sparse_full(
                 if not verify_aba:
                     break
 
-                c0 = rm.chunks_read
-                recheck_raw = rm.read(alpha_addr + ry0 * width, rh * width)
-                aba_recheck_chunks += rm.chunks_read - c0
-                alpha_recheck = np.frombuffer(recheck_raw, dtype=np.uint8).reshape(rh, width)
+                sub_opaque_ratio = float(np.count_nonzero(sub_alpha == 255)) / float(sub_alpha.size)
+                if sub_opaque_ratio >= 0.80:
+                    # Full-screen Menu band: Alpha is mostly constant 255, so verify 1 Alpha sentinel row
+                    # (catches menu exit / overlay change) + up to 3 tiny 256 B YYUV sentinel slices
+                    # (catches menu highlight/cursor scroll at ~16x fewer USB chunks than full Alpha recheck).
+                    mid_r = ry0 + rh // 2
+                    c0 = rm.chunks_read
+                    a_mid_fresh = np.frombuffer(rm.read(alpha_addr + mid_r * width, width), dtype=np.uint8)
+                    aba_recheck_chunks += rm.chunks_read - c0
+                    alpha_changed = not np.array_equal(alpha[mid_r], a_mid_fresh)
+                    yyuv_changed = False
+                    if not alpha_changed:
+                        s_rows = sorted({ry0, mid_r, max(ry0, ry1 - 2)})
+                        def_x_byte = min(256, max(0, (width * 2) // 4)) & ~3
+                        for sr in s_rows:
+                            rel_r = sr - ry0
+                            row_mask = dilated_2d[rel_r]
+                            s_len = min(256, width * 2 - def_x_byte) & ~3
+                            p0 = def_x_byte // 4
+                            p1 = (def_x_byte + s_len) // 4
+                            if p1 <= p0 or not np.all(row_mask[p0:p1]):
+                                active_idx = np.flatnonzero(row_mask)
+                                if active_idx.size == 0:
+                                    continue
+                                p0 = int(active_idx[0])
+                                run_end = p0
+                                max_pairs = min(half_w, p0 + 64)
+                                while run_end < max_pairs and row_mask[run_end]:
+                                    run_end += 1
+                                x_byte_off = p0 * 4
+                                s_len = (run_end - p0) * 4
+                            else:
+                                x_byte_off = def_x_byte
+                            if s_len <= 0:
+                                continue
+                            row_off = sr * width * 2 + x_byte_off
+                            c0 = rm.chunks_read
+                            fresh_slice = rm.read(color_addr + row_off, s_len)
+                            aba_recheck_chunks += rm.chunks_read - c0
+                            if bytes(yyuv_buf[row_off : row_off + s_len]) != fresh_slice:
+                                yyuv_changed = True
+                                break
+                    if not alpha_changed and not yyuv_changed:
+                        aba_verified_bands += 1
+                        break
+                    if alpha_changed:
+                        c0 = rm.chunks_read
+                        recheck_raw = rm.read(alpha_addr + ry0 * width, rh * width)
+                        aba_recheck_chunks += rm.chunks_read - c0
+                        alpha[ry0:ry1] = np.frombuffer(recheck_raw, dtype=np.uint8).reshape(rh, width)
+                    aba_retries += 1
+                    if attempt == max_aba_retries:
+                        aba_verified_bands += 1
+                else:
+                    c0 = rm.chunks_read
+                    recheck_raw = rm.read(alpha_addr + ry0 * width, rh * width)
+                    aba_recheck_chunks += rm.chunks_read - c0
+                    alpha_recheck = np.frombuffer(recheck_raw, dtype=np.uint8).reshape(rh, width)
 
-                if np.array_equal(sub_alpha, alpha_recheck):
-                    aba_verified_bands += 1
-                    break
+                    if np.array_equal(sub_alpha, alpha_recheck):
+                        aba_verified_bands += 1
+                        break
 
-                # Live OSD mutated mid-band (e.g. P-mode AE 1/4 <-> 1/5): adopt fresh Alpha & retry YYUV
-                alpha[ry0:ry1] = alpha_recheck
-                aba_retries += 1
-                if attempt == max_aba_retries:
-                    aba_verified_bands += 1
+                    # Live OSD mutated mid-band (e.g. P-mode AE 1/4 <-> 1/5): adopt fresh Alpha & retry YYUV
+                    alpha[ry0:ry1] = alpha_recheck
+                    aba_retries += 1
+                    if attempt == max_aba_retries:
+                        aba_verified_bands += 1
 
         if progress_cb:
             progress_cb("OSD-BandABA", by1 * width, alpha_bytes)
@@ -437,6 +491,7 @@ def read_osd_sparse_full(
 
     dt = time.monotonic() - t0
     full_yyuv_chunks = (yyuv_total_bytes + 1007) // 1008
+    opaque_pct = round(100.0 * opaque_px / alpha_bytes, 2)
     stats = {
         "mode": "full_sparse_band_aba",
         "width": width,
@@ -444,8 +499,9 @@ def read_osd_sparse_full(
         "alpha_min": a_min,
         "alpha_max": a_max,
         "nonzero_alpha_pct": round(100.0 * nz_px / alpha_bytes, 2),
-        "opaque_alpha_pct": round(100.0 * opaque_px / alpha_bytes, 2),
-        "fully_opaque_menu": (a_min == 255),
+        "opaque_alpha_pct": opaque_pct,
+        "alpha_strictly_255": (a_min == 255),
+        "fully_opaque_menu": (a_min == 255 or opaque_pct >= 85.0),
         "yyuv_spans": total_spans,
         "yyuv_bytes_read": total_span_bytes,
         "yyuv_bytes_total": yyuv_total_bytes,
@@ -617,6 +673,8 @@ def make_pipeline_breakdown(
     osd_rgba: np.ndarray,
     final_rgb: np.ndarray,
     caption: str,
+    *,
+    is_menu_only: bool = False,
 ) -> Image.Image:
     """Create a 2x2 breakdown: Raw ISP | V6.6 Graded Layer0 | OSD RGBA | Final Display-Exact."""
     h, w, _ = final_rgb.shape
@@ -642,11 +700,14 @@ def make_pipeline_breakdown(
     osd_pil = Image.fromarray(osd_rgba, mode="RGBA").resize((tw, th), Image.Resampling.BILINEAR)
     osd_on_chk = Image.alpha_composite(Image.fromarray(chk, mode="RGB").convert("RGBA"), osd_pil).convert("RGB")
 
+    t1 = "1. Hardware Video Layer (OFF in Full-Screen Menu)" if is_menu_only else "1. Raw Stock ISP (Ungraded NV12)"
+    t2 = "2. Menu Backdrop Canvas (Hardware Pure Black)" if is_menu_only else "2. V6.6 Bit-Exact Layer0 (LUT + Halation + Grain)"
+    t4 = "4. Final Display-Exact Menu (engine1548 Composite)" if is_menu_only else "4. Final Display-Exact Screen (engine1548 Composite)"
     tiles = [
-        ("1. Raw Stock ISP (Ungraded NV12)", Image.fromarray(raw_bg).resize((tw, th), Image.Resampling.BILINEAR)),
-        ("2. V6.6 Bit-Exact Layer0 (LUT + Halation + Grain)", Image.fromarray(graded_bg).resize((tw, th), Image.Resampling.BILINEAR)),
+        (t1, Image.fromarray(raw_bg).resize((tw, th), Image.Resampling.BILINEAR)),
+        (t2, Image.fromarray(graded_bg).resize((tw, th), Image.Resampling.BILINEAR)),
         ("3. Live OpenVG OSD (YYUV + Alpha from DRAM)", osd_on_chk),
-        ("4. Final Display-Exact Screen (engine1548 Composite)", Image.fromarray(final_rgb).resize((tw, th), Image.Resampling.BILINEAR)),
+        (t4, Image.fromarray(final_rgb).resize((tw, th), Image.Resampling.BILINEAR)),
     ]
     for i, (title, im) in enumerate(tiles):
         col = i % 2
@@ -759,9 +820,43 @@ def capture_display_screen(
             ),
         }
 
-    # ---- Step B: Read & V6.6-grade LiveView NV12 background (unless 100% opaque MENU) ----
+    # ---- Step B: Read & V6.6-grade LiveView NV12 background (unless full-screen MENU / video off) ----
     vid_meta = read_route_latest_nv12_meta(rm, l0_ptr, route_idx)
-    if not live_osd_matches_target and vid_meta is not None:
+    force_ungraded_video = False
+    video_skip_reason: str | None = None
+    if fully_opaque_menu:
+        op_pct = (res.get("osd_capture") or {}).get("opaque_alpha_pct", 100.0)
+        video_skip_reason = f"Full-screen MENU OSD (opaque_alpha_pct={op_pct}%, hardware video backdrop off)"
+        vid_meta = None
+    elif live_osd_matches_target:
+        l0_active_route = (snap.get("layer0") or {}).get("active_route")
+        if l0_active_route == 0xFFFFFFFF:
+            # Layer0 is paused (Menu / Playback / non-LiveView): never bleed stale pre-menu Layer0 history.
+            # Check live DISP hardware descriptor instead (non-zero in Playback, 0 in Menu).
+            vw_d, vh_d = (1024, 682) if target == "lcd" else (1280, 852)
+            disp_off = 0xC78 if target == "lcd" else 0x1AE8
+            disp_y_raw, disp_uv_raw = struct.unpack("<QQ", rm.read(ADDR_DISP + disp_off + 0x110, 16))
+            disp_y = _to_raw_dram(disp_y_raw, vw_d * vh_d)
+            disp_uv = _to_raw_dram(disp_uv_raw, vw_d * (vh_d // 2))
+            if disp_y and disp_uv:
+                vid_meta = {
+                    "route_idx": route_idx,
+                    "route_name": target.upper(),
+                    "seq": 0,
+                    "slot": -1,
+                    "y_addr": disp_y,
+                    "uv_addr": disp_uv,
+                    "y_hex": hex(disp_y),
+                    "uv_hex": hex(disp_uv),
+                    "width": vw_d,
+                    "height": vh_d,
+                    "source": "disp_live_cache",
+                }
+                force_ungraded_video = True
+            else:
+                vid_meta = None
+                video_skip_reason = "Hardware video layer disabled (DISP cache Y=0, Layer0 paused)"
+    elif vid_meta is not None:
         # EXPEED 7 shares a single 6-slot ISP DRAM ring pool (0xa1f5f9800..0xa1fec3800)
         # across LCD (1024x682) and EVF (1280x852). Never decode a recycled slot with wrong stride!
         if target == "evf":
@@ -798,8 +893,9 @@ def capture_display_screen(
     if live_osd_matches_target:
         vx0, vy0, vx1, vy1 = osd_state["video_rect"]
 
-    if fully_opaque_menu:
-        res["video_capture"] = {"skipped": True, "reason": "OSD Alpha == 255 everywhere (full-screen MENU)"}
+    eff_grade_cfg = {"active": False} if force_ungraded_video else grade_cfg
+    if video_skip_reason:
+        res["video_capture"] = {"skipped": True, "reason": video_skip_reason}
     elif vid_meta is not None:
         vw, vh = vid_meta["width"], vid_meta["height"]
         print(
@@ -813,14 +909,14 @@ def capture_display_screen(
             )
             raw_vid_rgb = nv12_to_rgb_engine1548(raw_nv12, vw, vh)
             graded_nv12, g_meta = grade_nv12_v66(
-                raw_nv12, vw, vh, grade_cfg, rm=rm, lut_core_ptr=lut_core_ptr, assets_root=assets_root
+                raw_nv12, vw, vh, eff_grade_cfg, rm=rm, lut_core_ptr=lut_core_ptr, assets_root=assets_root
             )
             graded_vid_rgb = nv12_to_rgb_engine1548(graded_nv12, vw, vh)
             res["video_capture"] = v_stats
             res["grading"] = g_meta
 
             # Cross-validate against live Layer0Evidence (64x48) if route matches
-            if grade_cfg.get("active"):
+            if eff_grade_cfg.get("active"):
                 ev_after, ev_meta = read_evidence_after_rgb(rm, l0_ptr)
                 if ev_after is not None and ev_meta.get("width") == vw and ev_meta.get("height") == vh:
                     host_ev = sample_evidence_grid_rgb(graded_nv12, vw, vh)
@@ -841,7 +937,7 @@ def capture_display_screen(
             )
             raw_sub_rgb = nv12_to_rgb_engine1548(sub_nv12, vw, sub_h)
             graded_sub_nv12, g_meta = grade_nv12_v66(
-                sub_nv12, vw, sub_h, grade_cfg, rm=rm, lut_core_ptr=lut_core_ptr, assets_root=assets_root
+                sub_nv12, vw, sub_h, eff_grade_cfg, rm=rm, lut_core_ptr=lut_core_ptr, assets_root=assets_root
             )
             graded_sub_rgb = nv12_to_rgb_engine1548(graded_sub_nv12, vw, sub_h)
             raw_vid_rgb = np.array(Image.fromarray(raw_sub_rgb).resize((vw, vh), Image.Resampling.BILINEAR))
@@ -889,7 +985,12 @@ def capture_display_screen(
         )
         p_brk = out_dir / f"{target}_pipeline_breakdown.png"
         make_pipeline_breakdown(
-            raw_bg_canvas, graded_bg_canvas, np.dstack([osd_rgb, alpha]), final_rgb, cap
+            raw_bg_canvas,
+            graded_bg_canvas,
+            np.dstack([osd_rgb, alpha]),
+            final_rgb,
+            cap,
+            is_menu_only=bool(video_skip_reason),
         ).save(p_brk)
         res["files"]["pipeline_breakdown"] = str(p_brk)
     elif target == "evf" and vid_meta is None:
