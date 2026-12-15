@@ -1042,6 +1042,7 @@ def cmd_ext_menu_test(args: argparse.Namespace) -> int:
 def cmd_blackbox_watch(args: argparse.Namespace) -> int:
     out_dir = args.out_dir or (Path.cwd() / "z8_blackbox_watch_out")
     out_dir.mkdir(parents=True, exist_ok=True)
+    last_uptime_s = 0.0
     try:
         with open_transport(mode=args.transport) as tp:
             cli = Client(tp)
@@ -1052,6 +1053,7 @@ def cmd_blackbox_watch(args: argparse.Namespace) -> int:
             try:
                 while True:
                     f = bb.sample(step_name="watch", action_detail="stream")
+                    last_uptime_s = float(f.get("uptime_s") or 0.0)
                     if args.json:
                         print(json.dumps(f, ensure_ascii=False), flush=True)
                     else:
@@ -1059,15 +1061,19 @@ def cmd_blackbox_watch(args: argparse.Namespace) -> int:
                             f"{c['cpu']}:{'IDLE' if c['idle'] else c['task_entry_pc']}"
                             for c in f.get("rtos", {}).get("cpus", [])
                         )
+                        l0 = f.get("layer0") or {}
+                        fs = f.get("filmsim") or {}
                         print(
-                            f"[+{f.get('uptime_s', 0):8.2f}s] {f['source']:<20s} menu={f['menu']['page_hex']} "
+                            f"[+{last_uptime_s:8.2f}s] #{bb.frames_recorded:<5d} menu={f['menu']['page_hex']} "
                             f"ext={f['ext_ui']['view_name']}:{f['ext_ui']['cursor_row']} "
-                            f"err_nz={f['stock_err']['err_nz']} fl=+{len(f['flight_events'])} st=+{len(f['stream_events'])} | {cpus}",
+                            f"FS={fs.get('hdf_style_name', fs.get('hdf_style','?'))}/L{fs.get('hdf_level',0)}/w{fs.get('wysiwyg_preview',0)} "
+                            f"L0={l0.get('route_name','?')}:g{l0.get('grades',0)}/hdf{l0.get('last_hdf_us',0)}us/f{l0.get('frame_us',0)}us "
+                            f"err={f['stock_err']['err_nz']} fl=+{len(f['flight_events'])} | {cpus}",
                             flush=True,
                         )
                     if args.duration > 0 and (time.monotonic() - t0) >= args.duration:
                         break
-                    time.sleep(max(0.02, args.interval_ms / 1000.0))
+                    time.sleep(max(0.005, args.interval_ms / 1000.0))
             except KeyboardInterrupt:
                 pass
             finally:
@@ -1076,7 +1082,48 @@ def cmd_blackbox_watch(args: argparse.Namespace) -> int:
                 print(f"Blackbox stopped cleanly: {bb.summary()}")
             return EXIT_PASS
     except SuddenCameraDisconnectError as exc:
-        print(f"SUDDEN DISCONNECT! Crash Autopsy: {exc.autopsy_md}", file=sys.stderr)
+        print(f"SUDDEN DISCONNECT! Crash Autopsy: {exc.autopsy_md}", flush=True)
+        post_wait = float(getattr(args, "post_reboot_wait", 0.0) or 0.0)
+        if post_wait > 0:
+            print(f"[post-reboot] Polling up to {post_wait:.0f}s for camera reboot forensics...", flush=True)
+            deadline = time.monotonic() + post_wait
+            while time.monotonic() < deadline:
+                time.sleep(0.75)
+                try:
+                    with open_transport(mode=args.transport) as tp2:
+                        cli2 = Client(tp2)
+                        cli2.hello()
+                        rm2 = ReadOnlyReader(cli2)
+                        regs2 = rm2.debug.registers()
+                        cntpct2 = int(regs2.get("CNTPCT_EL0", "0x0"), 16)
+                        cntfrq2 = int(regs2.get("CNTFRQ_EL0", "0x16e3600"), 16) or 24_000_000
+                        up2 = round(cntpct2 / cntfrq2, 3)
+                        post = {
+                            "reconnected_ts": round(time.time(), 4),
+                            "pre_disconnect_uptime_s": last_uptime_s,
+                            "post_reconnect_uptime_s": up2,
+                            "confirmed_reboot": bool(up2 < last_uptime_s),
+                            "build_id": hex(rm2.u32(ADDR_BUILD_ID)),
+                            "stock_errors": decode_stock_errors(rm2),
+                            "nf_ctrl": decode_nf_ctrl(rm2),
+                            "flight": decode_flight_ring(rm2, cntfrq=cntfrq2),
+                        }
+                        p_post = out_dir / "post_reboot_forensics.json"
+                        p_post.write_text(json.dumps(post, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        if exc.autopsy_md and exc.autopsy_md.is_file():
+                            with exc.autopsy_md.open("a", encoding="utf-8") as af:
+                                af.write(
+                                    f"\n## Post-Reboot Camera Forensics\n"
+                                    f"- **Confirmed Hardware Reboot**: `{post['confirmed_reboot']}` "
+                                    f"(uptime `{last_uptime_s}s` -> `{up2}s`)\n"
+                                    f"- **Post-Boot Stock Errors**: `{post['stock_errors']}`\n"
+                                    f"- **Post-Boot FXCRASH**: `{post['flight']['flight_priv']['has_crash_dump']}`\n"
+                                    f"- **Full Forensics JSON**: `{p_post}`\n"
+                                )
+                        print(f"[post-reboot] Reconnected! confirmed_reboot={post['confirmed_reboot']} uptime={up2}s -> {p_post}", flush=True)
+                        break
+                except Exception:
+                    continue
         return EXIT_CRASH_AUTOPSY
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1245,8 +1292,9 @@ def main() -> int:
     p_em.add_argument("--json", action="store_true")
 
     p_bb = sub.add_parser("blackbox-watch", help="Run standalone 25 Hz fsync blackbox flight recorder with 300 ms pre-crash dump")
-    p_bb.add_argument("--duration", type=float, default=0.0, help="Seconds to record (0 = until Ctrl+C)")
+    p_bb.add_argument("--duration", type=float, default=0.0, help="Seconds to record (0 = until Ctrl+C or crash)")
     p_bb.add_argument("--interval-ms", type=float, default=40.0)
+    p_bb.add_argument("--post-reboot-wait", type=float, default=20.0, help="Seconds to poll for camera reboot forensics after sudden disconnect (0 = disable)")
     p_bb.add_argument("--out-dir", type=Path, default=None)
     p_bb.add_argument("--json", action="store_true")
 

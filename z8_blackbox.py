@@ -42,8 +42,11 @@ from z8_livedebug import (
     FLIGHT_EVENT_NAMES,
     HB_SLOT_NAMES,
     HB_STAGE_NAMES,
+    HDF_STYLE_NAMES,
     LIVE_EV_NAMES,
     ReadOnlyReader,
+    SMP_PHASE_NAMES,
+    TB_STATE_NAMES,
     V71R7_DRAM_ANCHOR_VA,
     V71R7_DRAM_FLIGHT_HEAD_VA,
     V71R7_DRAM_FLIGHT_PRIV_VA,
@@ -342,10 +345,14 @@ def decode_fast_diag_packet(raw: bytes) -> dict[str, Any]:
     }
 
 
-def decode_nikon_rtos_scheduler_ro(rm: ReadOnlyReader) -> dict[str, Any]:
+def decode_nikon_rtos_scheduler_ro(
+    rm: ReadOnlyReader,
+    *,
+    cached_per_cpus: tuple[int, int, int] | None = None,
+) -> dict[str, Any]:
     """Read-only decoder for Nikon Z8 C3.11 3-core ITRON RTOS scheduler + exception frames."""
     g_spin = rm.u32(ADDR_GLOBAL_SPINLOCK)
-    per_cpus = struct.unpack("<3Q", rm.read(ADDR_PER_CPU_TBL, 24))
+    per_cpus = cached_per_cpus or struct.unpack("<3Q", rm.read(ADDR_PER_CPU_TBL, 24))
     exc_ptrs = struct.unpack("<3Q", rm.read(ADDR_EXC_FRAME_TBL, 24))
     cpus: list[dict[str, Any]] = []
     for cpu in range(3):
@@ -385,33 +392,65 @@ def sample_readonly_fast(
     since_flight_seq: int = 0,
     since_stream_seq: int = 0,
     cached_lr_va: int | None = None,
+    cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """Read-only fallback blackbox frame for unmodified firmware (same schema as HFD1)."""
+    """Coalesced Mode 1 blackbox sampler with Layer0 / FilmSim / SMP / 3-Core RTOS telemetry."""
+    c = cache if cache is not None else {}
     regs = rm.debug.registers()
     cntpct = int(regs.get("CNTPCT_EL0", "0x0"), 16)
     cntfrq = int(regs.get("CNTFRQ_EL0", "0x16e3600"), 16) or 24_000_000
     cur_el = int(regs.get("CurrentEL", "0x4"), 16) >> 2
     daif = regs.get("DAIF", "0x0")
 
-    standby_q = rm.u32(ADDR_STANDBY_QUIESCE)
-    panel_l0 = rm.u32(ADDR_PANEL_BANK_L0)
-    menu = decode_menu_state(rm)
-    rtos = decode_nikon_rtos_scheduler_ro(rm)
-    hb_info = decode_heartbeats(rm, cntpct=cntpct, cntfrq=cntfrq)
-    gates = decode_kernel_gates(rm)
-    serr = decode_stock_errors(rm)
-    wd_raw = rm.read(V71R7_DRAM_WATCHDOG_VA, 32)
-    wd_stalled, wd_dumps, wd_err = struct.unpack_from("<3I", wd_raw, 4)
-    xm6_hw = rm.u32(ADDR_XM6_STATE)
-    xm6_loaded = rm.read(ADDR_XM6_LOADED, 1)[0]
-    xm6_fault = rm.read(ADDR_XM6_FAULT, 1)[0]
+    if "build_id" not in c:
+        c["build_id"] = hex(rm.u32(ADDR_BUILD_ID))
+    if "per_cpus" not in c:
+        c["per_cpus"] = struct.unpack("<3Q", rm.read(ADDR_PER_CPU_TBL, 24))
 
-    # NF_CTRL + ExtUiCtx
-    ctrl_raw = rm.read(ADDR_NF_CTRL, 112)
+    # Coalesced Read 1: 0xA11640000..0xA116400A0 (160 B = Anchor + IoGate + NEON Sentinel)
+    blk_anc = rm.read(V71R7_DRAM_ANCHOR_VA, 160)
+    anc_magic, _anc_flags, lut_ptr, l0_ptr, _menu_ptr, _permit, lut_gen, _xm6_ptr = struct.unpack_from("<IIQQQIIQ", blk_anc, 0)
+    lut_master, lut_mask, _xm6_m = struct.unpack_from("<BBB", blk_anc, 48)
+    iog_raw = struct.unpack_from("<Q", blk_anc, 0x40)[0]
+    io_gate = {
+        "raw": hex(iog_raw),
+        "epoch": iog_raw >> 32,
+        "open": bool(iog_raw & 1),
+        "stopped": bool(iog_raw & 0x80000000),
+        "early_off": bool(iog_raw & 0x04000000),
+        "frame_leases": (iog_raw & 0x78000000) >> 27,
+        "helper_jpeg_busy": bool(iog_raw & 0x01000000),
+        "helper_rear_busy": bool(iog_raw & 0x02000000),
+        "card_io_refs": (iog_raw & 0x00FFFFFE) >> 1,
+    }
+    _ns_magic, ns_status, _ns_runs, ns_fails, _ns_ok, _ = struct.unpack_from("<6I", blk_anc, 0x80)
+
+    # Coalesced Read 2: 0xA11641800..0xA11641948 (328 B = FlightHead + 8 Heartbeats + Watchdog + FXCRASH peek)
+    blk_fl = rm.read(V71R7_DRAM_FLIGHT_HEAD_VA, 328)
+    fl_head = struct.unpack_from("<Q", blk_fl, 0)[0]
+    hbs = _decode_hb_bytes(blk_fl[8:264], cntpct, cntfrq)
+    wd_stalled, wd_dumps, wd_err = struct.unpack_from("<3I", blk_fl, 264 + 4)
+    fxcrash_present = bool(blk_fl[320] != 0)
+
+    # Coalesced Read 3: 0xA1171B050..0xA1171B100 (176 B = StandbyQuiesce + RegRoot + Z8NfControlState)
+    blk_nf = rm.read(ADDR_STANDBY_QUIESCE, 176)
+    standby_q = struct.unpack_from("<I", blk_nf, 0)[0]
+    reg_ptr = struct.unpack_from("<Q", blk_nf, 0x30)[0]
+    ctrl_raw = blk_nf[0x40:0xB0]
     nf_dirty, nf_ok, nf_err, xst, xmk = struct.unpack_from("<5I", ctrl_raw, 0x34)
     c64_lim = struct.unpack_from("<I", ctrl_raw, 0x1C)[0]
     port_on = struct.unpack_from("<I", ctrl_raw, 0x30)[0]
     ui_ptr = to_raw_dram(struct.unpack_from("<Q", ctrl_raw, 0x58)[0], 72)
+
+    panel_l0 = rm.u32(ADDR_PANEL_BANK_L0)
+    menu = decode_menu_state(rm)
+    rtos = decode_nikon_rtos_scheduler_ro(rm, cached_per_cpus=c["per_cpus"])
+    serr = decode_stock_errors(rm)
+    xm6_hw = rm.u32(ADDR_XM6_STATE)
+    xm6_lf = rm.read(ADDR_XM6_LOADED, 8)
+    xm6_loaded, xm6_fault = xm6_lf[0], xm6_lf[6]
+
+    # ExtUiCtx (only dereference page when active)
     ext_ui = {
         "active": False, "view": 0, "view_name": "VIEW_ROOT",
         "cursor_row": 0, "row_count": 0, "lang": 0, "reset_armed": False, "reset_done": False,
@@ -437,18 +476,134 @@ def sample_readonly_fast(
                 "reset_armed": uarm, "reset_done": udone,
             }
 
-    # Incremental FlightRing
-    fl_head = rm.u64(V71R7_DRAM_FLIGHT_HEAD_VA)
+    # Resolve & cache FxRegistry -> LiveRuntime & FilmSim pointers
+    lr_va = cached_lr_va
+    fs_va = c.get("fs_va")
+    if lr_va is None or fs_va is None:
+        r_va = to_raw_dram(reg_ptr, 64)
+        if r_va:
+            r_raw = rm.read(r_va, 64)
+            if struct.unpack_from("<I", r_raw, 0)[0] == 0x47525846:
+                fui = to_raw_dram(struct.unpack_from("<Q", r_raw, 8)[0], 38440)
+                if fui and rm.u32(fui) == 0x4C50554B:
+                    lr_va = to_raw_dram(rm.u64(fui + 8), 23904) or 0
+                    fs_va = to_raw_dram(rm.u64(fui + 38424), 4120) or 0
+        lr_va = lr_va or 0
+        fs_va = fs_va or 0
+        c["fs_va"] = fs_va
+
+    # Layer0Ctx (1 single 464 B read -> exact Halation / HDF preview timing & errors!)
+    layer0: dict[str, Any] = {}
+    l0_va = to_raw_dram(l0_ptr, 464) if anc_magic == 0x56373137 else 0
+    if l0_va:
+        l0_raw = rm.read(l0_va, 464)
+        if struct.unpack_from("<I", l0_raw, 0)[0] == 0x4C305637:
+            m = l0_raw[8 : 8 + 416]
+            u32m = lambda o: struct.unpack_from("<I", m, o)[0]
+            i32m = lambda o: struct.unpack_from("<i", m, o)[0]
+            u64m = lambda o: struct.unpack_from("<Q", m, o)[0]
+            ar = u32m(272)
+            layer0 = {
+                "active_route": ar,
+                "route_name": "EVF" if ar == 3 else ("LCD" if ar == 0 else ("PAUSED" if ar == 0xFFFFFFFF else f"r{ar}")),
+                "online": u32m(132),
+                "enabled": u32m(136),
+                "display_ready": u32m(140),
+                "mode_ok": u32m(144),
+                "hook_active": u32m(148),
+                "quarantined": u32m(152),
+                "fps_milli": u32m(288),
+                "grades": u32m(72),
+                "grade_us": u32m(76),
+                "max_grade_us": u32m(80),
+                "frame_us": u32m(352),
+                "max_frame_us": u32m(356),
+                "overlapped_frames": u32m(360),
+                "wait_no_bank": u32m(332),
+                "last_copy_us": u32m(376),
+                "last_lut_us": u32m(380),
+                "last_hdf_us": u32m(384),
+                "last_grain_us": u32m(388),
+                "smp_helpers_online": u32m(404),
+                "errors": u32m(120),
+                "last_result": i32m(124),
+                "pool_result": i32m(128),
+                "disp_calls": u32m(16),
+                "disp_substituted": u32m(20),
+                "vsync_seq": u64m(240),
+                "last_sub_raw_y": hex(u64m(224)),
+                "last_stock_y": hex(u64m(232)),
+            }
+
+    # FilmSim runtime (128 B head + 96 B mid -> exact HDF style/WYSIWYG + triple-buffer lv_tb_slots!)
+    filmsim: dict[str, Any] = {}
+    if fs_va:
+        fs_b0 = rm.read(fs_va, 128)
+        if struct.unpack_from("<I", fs_b0, 0)[0] == 0x46535231:
+            fs_mid = rm.read(fs_va + 4020, 96)
+            fcfg = fs_b0[64:128]
+            hsty = fcfg[30]
+            tb = struct.unpack_from("<I", fs_mid, 80)[0]
+            filmsim = {
+                "cfg_active": struct.unpack_from("<I", fs_b0, 16)[0],
+                "dormant": struct.unpack_from("<I", fs_b0, 20)[0],
+                "film_style": fcfg[16],
+                "zf_intensity": fcfg[17],
+                "hdf_level": fcfg[25],
+                "hdf_style": hsty,
+                "hdf_style_name": HDF_STYLE_NAMES.get(hsty, f"s{hsty}"),
+                "apply_mode": fcfg[27],
+                "xm6_mode": fcfg[28],
+                "wysiwyg_preview": fcfg[29],
+                "pool_suspended": struct.unpack_from("<I", fs_mid, 76)[0],
+                "lv_tb_slots": [TB_STATE_NAMES.get((tb >> (s * 3)) & 7, "?") for s in range(3)],
+                "photo0_completed": struct.unpack_from("<I", fs_mid, 12)[0],
+                "photo0_failed": struct.unpack_from("<I", fs_mid, 20)[0],
+            }
+
+    # V71r7SmpPool (1 single 1,008 B chunk at lut_ptr + 1792 -> header + BOTH CPU1/CPU2 helpers!)
+    smp: dict[str, Any] = {}
+    lut_va = to_raw_dram(lut_ptr, 2816) if anc_magic == 0x56373137 else 0
+    if lut_va:
+        smp_raw = rm.read(lut_va + 1792, 1008)
+        (
+            _sm, s_init, s_stop, s_lock, s_jwait, s_preempt,
+            s_djpeg, s_drear, s_quar,
+        ) = struct.unpack_from("<9I", smp_raw, 0)
+        helpers = []
+        for h_i in range(2):
+            hoff = 896 + h_i * 64
+            ph_raw, hcore, _hslot, _hsent, htid, _hsem = struct.unpack_from("<4I2i", smp_raw, hoff)
+            _hstk, hjgen, _hjptr = struct.unpack_from("<3Q", smp_raw, hoff + 24)
+            ph = ph_raw & 7
+            helpers.append({
+                "index": h_i,
+                "cpu": f"CPU{hcore - 1}" if 1 <= hcore <= 4 else str(hcore),
+                "phase": ph,
+                "phase_name": SMP_PHASE_NAMES.get(ph, str(ph)),
+                "phase_gen": ph_raw >> 3,
+                "task_id": htid,
+                "job_gen": hjgen,
+            })
+        smp = {
+            "initialized": s_init,
+            "stopped": s_stop,
+            "local_lock": s_lock,
+            "jpeg_waiting": s_jwait,
+            "rear_preempted_cnt": s_preempt,
+            "dispatches_jpeg": s_djpeg,
+            "dispatches_rear": s_drear,
+            "quarantine_cnt": s_quar,
+            "helpers": helpers,
+        }
+
+    # Incremental FlightRing (only fetched when fl_head moved!)
     fl_events: list[dict[str, Any]] = []
     if fl_head > since_flight_seq:
         fl_full = decode_flight_ring(rm, cntfrq=cntfrq)
         fl_events = [r for r in fl_full["all_records"] if r["seq"] > since_flight_seq]
 
     # Incremental LiveRuntime.stream.log
-    lr_va = cached_lr_va
-    if lr_va is None:
-        ptrs = resolve_nf_ptrs(rm)
-        lr_va = to_raw_dram(ptrs.get("live_rt", 0), 23904) or 0
     st_head = 0
     st_events: list[dict[str, Any]] = []
     if lr_va:
@@ -467,10 +622,10 @@ def sample_readonly_fast(
 
     frame = {
         "source": "readonly_fast_fallback",
-        "schema": 1,
+        "schema": 2,
         "host_ts": round(time.time(), 4),
         "more_pending": 0,
-        "build_id": hex(rm.u32(ADDR_BUILD_ID)),
+        "build_id": c["build_id"],
         "cntpct_el0": cntpct,
         "cntfrq_el0": cntfrq,
         "uptime_s": round(cntpct / cntfrq, 3),
@@ -489,17 +644,15 @@ def sample_readonly_fast(
         "key_inject_active": False,
         "rtos": rtos,
         "panic": {"latched": False},
-        "heartbeats": hb_info["slots"],
+        "heartbeats": hbs,
         "watchdog": {
             "stalled_slots": wd_stalled,
             "dumps_written": wd_dumps,
             "last_err": wd_err,
         },
-        "io_gate": gates["io_gate"],
-        "neon": {
-            "status": gates["neon_sentinel"]["status_code"],
-            "fail_count": gates["neon_sentinel"]["fail_count"],
-        },
+        "fxcrash_present": fxcrash_present,
+        "io_gate": io_gate,
+        "neon": {"status": ns_status, "fail_count": ns_fails},
         "xm6": {"hw_state": xm6_hw, "loaded": xm6_loaded, "fault": xm6_fault},
         "stock_err": {
             "err_nz": serr["err_nz"],
@@ -516,6 +669,10 @@ def sample_readonly_fast(
             "cfg_saves_ok": nf_ok,
             "cfg_saves_err": nf_err,
         },
+        "layer0": layer0,
+        "filmsim": filmsim,
+        "smp": smp,
+        "lut_core": {"active": lut_master, "stage_mask": lut_mask, "generation": lut_gen},
         "flight_head": fl_head,
         "stream_head": st_head,
         "flight_events": fl_events,
@@ -548,12 +705,14 @@ class BlackboxRecorder:
         self.since_flight_seq = 0
         self.since_stream_seq = 0
         self._cached_lr_va: int | None = None
+        self._ro_cache: dict[str, Any] = {}
         self.frames_recorded = 0
         self.flight_events_total = 0
         self.stream_events_total = 0
         self.emergency_dumps = 0
         self._last_emergency_ts = 0.0
         self._spinlock_streak = 0
+        self._smp_lock_streak = 0
         self._exc_streak: dict[str, int] = {}
         self._cpu_pin_tracker: dict[str, tuple[str, float]] = {}
         self.recent_frames: deque[dict[str, Any]] = deque(maxlen=60)
@@ -596,6 +755,7 @@ class BlackboxRecorder:
                         since_flight_seq=self.since_flight_seq,
                         since_stream_seq=self.since_stream_seq,
                         cached_lr_va=self._cached_lr_va,
+                        cache=self._ro_cache,
                     )
                 frame["step"] = step_name
                 frame["action"] = action_detail
@@ -636,7 +796,14 @@ class BlackboxRecorder:
 
                 if not frame.get("more_pending"):
                     break
-        except (EOFError, OSError, TimeoutError) as exc:
+        except (EOFError, OSError, TimeoutError, PtpError, BackendError, RuntimeError) as exc:
+            # For PtpError/BackendError/RuntimeError, verify whether camera link actually vanished
+            if isinstance(exc, (PtpError, BackendError, RuntimeError)):
+                try:
+                    _ = self.rm.u32(ADDR_BUILD_ID)
+                    raise
+                except Exception:
+                    pass
             aj, am = self.write_crash_autopsy(
                 f"{type(exc).__name__}: {exc}", step_name=step_name, action_detail=action_detail
             )
@@ -651,6 +818,8 @@ class BlackboxRecorder:
         reasons: list[str] = []
         if frame.get("panic", {}).get("latched"):
             reasons.append(f"EL1_PANIC_LATCHED(elr={frame['panic']['elr_el1']},esr={frame['panic']['esr_el1']})")
+        if frame.get("fxcrash_present"):
+            reasons.append("FXCRASH_BUFFER_NONEMPTY")
         if frame.get("stock_err", {}).get("err_nz"):
             reasons.append(f"STOCK_ERR_NZ(count={frame['stock_err']['nonzero_count']})")
         wd = frame.get("watchdog", {})
@@ -661,9 +830,25 @@ class BlackboxRecorder:
         if frame.get("xm6", {}).get("fault", 0) != 0:
             reasons.append(f"XM6_LOADER_FAULT({frame['xm6']['fault']})")
 
+        l0 = frame.get("layer0") or {}
+        if l0.get("errors", 0) > 0:
+            reasons.append(f"LAYER0_ERRORS({l0['errors']},last_rc={l0.get('last_result')})")
+        if l0.get("quarantined", 0) > 0:
+            reasons.append(f"LAYER0_QUARANTINED({l0['quarantined']})")
+
+        smp = frame.get("smp") or {}
+        if smp.get("local_lock", 0) != 0:
+            self._smp_lock_streak += 1
+            if self._smp_lock_streak >= 2:
+                reasons.append(f"SMP_LOCAL_LOCK_STUCK(streak={self._smp_lock_streak})")
+        else:
+            self._smp_lock_streak = 0
+
+        rear_warn_ms = min(200.0, self.stall_warn_ms)
         for hb in frame.get("heartbeats", []):
             age = hb.get("age_ms")
-            if hb.get("busy") and hb.get("stage", 0) != 0 and age is not None and age >= self.stall_warn_ms:
+            thresh = rear_warn_ms if hb.get("slot") in (4, 5, 6) else self.stall_warn_ms
+            if hb.get("busy") and hb.get("stage", 0) != 0 and age is not None and age >= thresh:
                 reasons.append(
                     f"HB_STALL_PRECURSOR({hb['name']} {hb['cpu']} stage={hb['stage_name']} age={age}ms)"
                 )
@@ -677,6 +862,7 @@ class BlackboxRecorder:
             self._spinlock_streak = 0
 
         now_m = time.monotonic()
+        any_busy = any(h.get("busy") and h.get("stage", 0) != 0 for h in frame.get("heartbeats", []))
         for c in rtos.get("cpus", []):
             cname = c["cpu"]
             if c.get("exc_active"):
@@ -685,16 +871,23 @@ class BlackboxRecorder:
                     reasons.append(f"CPU_EXC_STUCK({cname} elr={c.get('exc_elr_lo')} streak={self._exc_streak[cname]})")
             else:
                 self._exc_streak[cname] = 0
-            if cname in ("CPU1", "CPU2") and not c.get("idle") and c.get("tcb_prio", 99) <= 32:
+            # Any task prio <= 39 can starve WTDG_C3 (prio 40) if pinned continuously
+            if cname in ("CPU1", "CPU2") and not c.get("idle") and c.get("tcb_prio", 99) <= 39:
                 sig = f"{c['current_tcb']}:{c['task_entry_pc']}"
                 prev = self._cpu_pin_tracker.get(cname)
                 if prev is None or prev[0] != sig:
                     self._cpu_pin_tracker[cname] = (sig, now_m)
-                elif (now_m - prev[1]) * 1000.0 >= self.stall_warn_ms:
-                    # Only flag if a pipeline heartbeat is also busy or irq_depth > 0
-                    any_busy = any(h.get("busy") and h.get("stage", 0) != 0 for h in frame.get("heartbeats", []))
-                    if any_busy or c.get("irq_depth", 0) > 0:
-                        reasons.append(f"RTOS_CPU_PINNED({cname} {sig} prio={c['tcb_prio']})")
+                else:
+                    pinned_ms = (now_m - prev[1]) * 1000.0
+                    if pinned_ms >= rear_warn_ms and (any_busy or c.get("irq_depth", 0) > 0):
+                        reasons.append(f"RTOS_CPU_PINNED({cname} {sig} prio={c['tcb_prio']} {pinned_ms:.0f}ms)")
+                    elif pinned_ms >= 2000.0:
+                        # Sustained >=2s continuous prio<=39 occupancy starves WTDG_C3 (prio 40)
+                        # even when individual frames complete without a single-frame stall!
+                        f_us = (frame.get("layer0") or {}).get("frame_us", 0)
+                        reasons.append(
+                            f"CPU_STARVATION_PRECURSOR({cname} {sig} prio={c['tcb_prio']} pinned={pinned_ms:.0f}ms frame_us={f_us})"
+                        )
             else:
                 self._cpu_pin_tracker.pop(cname, None)
 
@@ -870,8 +1063,16 @@ class BlackboxRecorder:
         ]
         if last:
             md_lines.append(f"- **Uptime**: `{last.get('uptime_s')} s` | **Build ID**: `{last.get('build_id')}` | **Menu**: `{last.get('menu')}` | **ExtUI**: `{last.get('ext_ui')}`")
-            md_lines.append(f"- **Panic Latch**: `{last.get('panic')}` | **Stock Error**: `{last.get('stock_err')}` | **Watchdog**: `{last.get('watchdog')}`")
+            md_lines.append(f"- **Panic Latch**: `{last.get('panic')}` | **Stock Error**: `{last.get('stock_err')}` | **Watchdog**: `{last.get('watchdog')}` | **FXCRASH**: `{last.get('fxcrash_present')}`")
             md_lines.append(f"- **IoGate**: `{last.get('io_gate')}` | **XM6**: `{last.get('xm6')}` | **Spinlock**: `{last.get('rtos', {}).get('global_spinlock')}`")
+            if last.get("layer0"):
+                md_lines.append(f"- **Layer0 Preview**: `{last.get('layer0')}`")
+            if last.get("filmsim"):
+                md_lines.append(f"- **FilmSim / HDF / Triple-Buffer**: `{last.get('filmsim')}`")
+            if last.get("smp"):
+                md_lines.append(f"- **3-Core SMP Pool**: `{last.get('smp')}`")
+            if last.get("lut_core"):
+                md_lines.append(f"- **LutCore**: `{last.get('lut_core')}`")
             md_lines.append("")
             md_lines.append("### 3-Core Nikon ITRON RTOS Running Tasks")
             for c in last.get("rtos", {}).get("cpus", []):
@@ -885,6 +1086,34 @@ class BlackboxRecorder:
                     md_lines.append(
                         f"- `{hb['name']}` ({hb['cpu']}): stage=`{hb['stage_name']}` busy=`{hb['busy']}` age=`{hb['age_ms']} ms` cap=`{hb['cap_num']}`"
                     )
+        if frames:
+            md_lines.append("")
+            md_lines.append("## Last 15 Frames Timeline Before Disconnect")
+            md_lines.append("| Uptime | Menu / ExtUI | FilmSim HDF / WYSI / TB | Layer0 (route/grades/hdf_us/frame_us/wait) | SMP (lock/H0/H1) | CPU1 / CPU2 Entry | Active Rear HB |")
+            md_lines.append("|---:|---|---|---|---|---|---|")
+            for fr in frames[-15:]:
+                l0 = fr.get("layer0") or {}
+                fs = fr.get("filmsim") or {}
+                sp = fr.get("smp") or {}
+                h_str = ",".join(f"{h.get('phase_name','?')}" for h in (sp.get("helpers") or []))
+                cpus = fr.get("rtos", {}).get("cpus") or []
+                c12 = "/".join(
+                    ("IDLE" if c.get("idle") else f"{c.get('task_entry_pc')}(p{c.get('tcb_prio')})")
+                    for c in cpus[1:3]
+                )
+                rhb = ",".join(
+                    f"{h['name']}:{h['stage_name']}({h['age_ms']}ms)"
+                    for h in (fr.get("heartbeats") or [])
+                    if h.get("slot") in (4, 5, 6) and (h.get("busy") or h.get("stage", 0) != 0)
+                ) or "idle"
+                eu = fr.get("ext_ui") or {}
+                mn = fr.get("menu") or {}
+                md_lines.append(
+                    f"| {fr.get('uptime_s', 0):.3f}s | {mn.get('page_hex','?')}/{eu.get('view_name','?')}:{eu.get('cursor_row',0)} "
+                    f"| {fs.get('hdf_style_name', fs.get('hdf_style','?'))}/L{fs.get('hdf_level',0)} w={fs.get('wysiwyg_preview','?')} tb={fs.get('lv_tb_slots','?')} "
+                    f"| {l0.get('route_name','?')} g={l0.get('grades',0)} hdf={l0.get('last_hdf_us',0)}us f={l0.get('frame_us',0)}us wn={l0.get('wait_no_bank',0)} "
+                    f"| lk={sp.get('local_lock',0)} [{h_str}] | {c12} | {rhb} |"
+                )
         if self.warnings:
             md_lines.append("")
             md_lines.append("## Pre-Disconnect Early Warnings")

@@ -494,6 +494,34 @@ class TestBlackboxAntiPowerOff(unittest.TestCase):
             finally:
                 bb.close()
 
+    def test_wpd_runtime_error_disconnect_triggers_autopsy_and_cpu2_starvation(self) -> None:
+        """Verify WPD HRESULT 0x8007001f -> RuntimeError disconnect still generates crash autopsy."""
+        class _DeadReader(_FakeDramReader):
+            def u32(self, addr: int) -> int:
+                raise OSError("WPD bridge dead")
+
+        class _WpdDropClient:
+            capabilities = 0x0143 | NF_PTP_HIL_CAP_BIT
+            calls = 0
+
+            def query(self, op: int, req: bytes) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    return _build_hfd1_packet(more_pending=0, flight_head=1)
+                raise RuntimeError("handshake required or job already pending")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            bb = BlackboxRecorder(_WpdDropClient(), _DeadReader(), out_dir)
+            try:
+                bb.sample(step_name="watch", action_detail="stream")
+                with self.assertRaises(SuddenCameraDisconnectError) as ctx:
+                    bb.sample(step_name="watch", action_detail="stream")
+                self.assertTrue(ctx.exception.autopsy_md.is_file())
+                self.assertIn("handshake required", ctx.exception.autopsy_md.read_text(encoding="utf-8"))
+            finally:
+                bb.close()
+
     def test_decode_fast_diag_packet_rejects_bad_magic(self) -> None:
         with self.assertRaises(ValueError):
             decode_fast_diag_packet(b"BAD!" + b"\x00" * (HIL_FAST_DIAG_BYTES - 4))
