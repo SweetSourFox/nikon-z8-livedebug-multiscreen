@@ -29,7 +29,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-from ptp_client import Client
+from ptp_client import BackendError, Client
 from z8_blackbox import (
     EXT_VIEW_NAMES,
     HIL_SUBOP_EXT_CFG_OP,
@@ -748,20 +748,35 @@ class HilController:
         else:
             time.sleep(sec)
 
+    def disarm_key_inject(self, *, step: str = "hil_menu") -> None:
+        """Cleanly reset HIL_STATE.btn1/btn2 to 0xFF with minimal 20 ms no-op hold."""
+        if not self.supported:
+            return
+        try:
+            req = struct.pack("<IBBbbII", HIL_SUBOP_KEY_INJECT, 0xFF, 0xFF, 0, 0, 20, 0)
+            self.client.query(NF_PTP_OP_HIL_EXT, req)
+            self._sleep(0.03, step=step, action="key_disarm")
+        except Exception:
+            pass
+
     def key_inject(
         self,
-        key_name: str,
+        key_name: str | int,
         *,
-        key2_name: str | None = None,
+        key2_name: str | int | None = None,
         hold_ms: int = 75,
         settle_s: float = 0.22,
         step: str = "hil_menu",
     ) -> dict[str, Any]:
         """Inject a hardware-auto-expiring virtual physical button press at 0x41020884."""
         self._require()
-        b1 = MCU_KEYS[key_name] if key_name in MCU_KEYS else int(key_name)
-        b2 = 0xFF if key2_name is None else (MCU_KEYS[key2_name] if key2_name in MCU_KEYS else int(key2_name))
-        req = struct.pack("<IBBbbI", HIL_SUBOP_KEY_INJECT, b1, b2, 0, 0, int(hold_ms))
+        b1 = MCU_KEYS[key_name] if isinstance(key_name, str) and key_name in MCU_KEYS else int(key_name)
+        b2 = (
+            0xFF
+            if key2_name is None
+            else (MCU_KEYS[key2_name] if isinstance(key2_name, str) and key2_name in MCU_KEYS else int(key2_name))
+        )
+        req = struct.pack("<IBBbbII", HIL_SUBOP_KEY_INJECT, b1, b2, 0, 0, int(hold_ms), 0)
         resp = self.client.query(NF_PTP_OP_HIL_EXT, req)
         magic, seq, h_ms, cnt = struct.unpack_from("<4I", resp, 0)
         self._sleep(max(hold_ms / 1000.0 + 0.05, settle_s), step=step, action=f"key_{key_name}")
@@ -777,7 +792,7 @@ class HilController:
         step: str = "hil_menu",
     ) -> dict[str, Any]:
         self._require()
-        req = struct.pack("<IBBbbI", HIL_SUBOP_KEY_INJECT, 0xFF, 0xFF, int(main_dial), int(sub_dial), int(hold_ms))
+        req = struct.pack("<IBBbbII", HIL_SUBOP_KEY_INJECT, 0xFF, 0xFF, int(main_dial), int(sub_dial), int(hold_ms), 0)
         resp = self.client.query(NF_PTP_OP_HIL_EXT, req)
         magic, seq, h_ms, cnt = struct.unpack_from("<4I", resp, 0)
         self._sleep(settle_s, step=step, action="dial_inject")
@@ -856,10 +871,22 @@ class HilController:
                 self.key_inject("left", step=step)
                 st = inspect_ext_menu_full(self.rm)
 
-        # 2. Ensure main menu is open
-        if st["layer1_menu_stack"]["page_id"] == 0:
-            self.key_inject("menu", settle_s=0.35, step=step)
+        # 2. Ensure main menu is open (detect event-driven STM32 SPI idle immediately)
+        pid_before = int(st["layer1_menu_stack"]["page_id"])
+        if pid_before != 0x05D5:
+            first_key = "menu" if pid_before in (0, 0x05D7) else "left"
+            k0 = self.key_inject(first_key, settle_s=0.35, step=step)
+            k_probe = self.key_inject(0xFF, hold_ms=20, settle_s=0.03, step=step)
             st = inspect_ext_menu_full(self.rm)
+            pid_after = int(st["layer1_menu_stack"]["page_id"])
+            if pid_after == pid_before and int(k_probe.get("inject_count", 0)) == int(k0.get("inject_count", 0)):
+                self.disarm_key_inject(step=step)
+                return {
+                    "ok": False,
+                    "spi_idle": True,
+                    "reached_page": st["layer1_menu_stack"]["page_hex"],
+                    "view": st["layer2_ext_ui"].get("view"),
+                }
 
         # 3. Walk back to Setup Menu (0x0297) or tab bar and open Row 0 -> 0x05D5
         for _ in range(16):
@@ -899,6 +926,171 @@ class HilController:
             "view": st["layer2_ext_ui"].get("view"),
         }
 
+    def run_rpc_7view_sweep(
+        self,
+        *,
+        step: str = "12_ext_menu_walk",
+        run_xm6_selftest: bool = True,
+    ) -> dict[str, Any]:
+        """Hands-free 7-view / hardware-gate sweep over HIL_SUBOP_EXT_CFG_OP when STM32 SPI is idle."""
+        self._require()
+        views_verified: dict[str, Any] = {}
+
+        # 1. VIEW_ROOT + Portrait hardware gate inline toggle (0xA116D3480)
+        p_before = int(self.rm.u32(ADDR_PORTRAIT_GATE_VA))
+        p_flip = 0 if p_before else 1
+        self.ext_cfg_apply(HIL_CFG_APPLY_PORTRAIT, bytes([p_flip]))
+        self._sleep(0.08, step=step, action="rpc_portrait_toggle")
+        p_toggled = int(self.rm.u32(ADDR_PORTRAIT_GATE_VA))
+        self.ext_cfg_apply(HIL_CFG_APPLY_PORTRAIT, bytes([1 if p_before else 0]))
+        self._sleep(0.08, step=step, action="rpc_portrait_restore")
+        p_back = int(self.rm.u32(ADDR_PORTRAIT_GATE_VA))
+        portrait_res = {
+            "before": p_before,
+            "toggled": p_toggled,
+            "restored": p_back,
+            "ok": (p_toggled != p_before and p_back == p_before),
+        }
+        st_root = inspect_ext_menu_full(self.rm)
+        root_crc_ok = bool(st_root["layer4_ext_cfg"].get("all_crc_valid"))
+        views_verified["VIEW_ROOT"] = {
+            "mode": "rpc",
+            "portrait_gate_ok": portrait_res["ok"],
+            "all_crc_valid": root_crc_ok,
+            "ok": bool(portrait_res["ok"] and root_crc_ok),
+        }
+
+        # 2. VIEW_LIVE: toggle pb_key (0 <-> 9) via HIL_CFG_APPLY_LIVE
+        lp0 = dict(st_root["layer4_ext_cfg"].get("live_photo") or {})
+        lp_pb0 = int(lp0.get("pb_key", 0))
+        lp_pb1 = 0 if lp_pb0 != 0 else 9
+        self.ext_cfg_apply(HIL_CFG_APPLY_LIVE, bytes([int(lp0.get("req", 0)), int(lp0.get("mute", 0)), lp_pb1]))
+        self._sleep(0.08, step=step, action="rpc_live_apply")
+        st_live = inspect_ext_menu_full(self.rm)
+        lp1 = dict(st_live["layer4_ext_cfg"].get("live_photo") or {})
+        views_verified["VIEW_LIVE"] = {
+            "mode": "rpc",
+            "pb_key_before": lp_pb0,
+            "pb_key_after": int(lp1.get("pb_key", -1)),
+            "ok": (int(lp1.get("pb_key", -1)) == lp_pb1 and bool(st_live["layer4_ext_cfg"].get("all_crc_valid"))),
+        }
+
+        # 3. VIEW_FILMSIM + real XM6 4/4 hardware self-test
+        fs_hex = (st_live["layer4_ext_cfg"].get("filmsim") or {}).get("raw_64b_hex", "")
+        fs_roundtrip_ok = False
+        if len(fs_hex) == 128:
+            self.ext_cfg_apply(HIL_CFG_APPLY_FILMSIM, bytes.fromhex(fs_hex))
+            self._sleep(0.08, step=step, action="rpc_filmsim_apply")
+            st_fs = inspect_ext_menu_full(self.rm)
+            fs_roundtrip_ok = bool((st_fs["layer4_ext_cfg"].get("crc_checks") or {}).get("fs_cfg", {}).get("valid"))
+        xm6_res: dict[str, Any] = {"state": 0, "mask": "0x0", "passed": not run_xm6_selftest}
+        if run_xm6_selftest:
+            self.ext_cfg_apply(HIL_CFG_REQ_ACTION, struct.pack("<I", Z8_NF_ACT_XM6_DIAG))
+            t_end = time.monotonic() + 8.0
+            xm6_st, xm6_mk = 0, 0
+            while time.monotonic() < t_end:
+                ctrl_st = decode_nf_ctrl(self.rm)
+                xm6_st = int(ctrl_st["xm6_diag_state"])
+                xm6_mk = int(ctrl_st["xm6_diag_mask"])
+                if xm6_st in (2, 3):
+                    break
+                self._sleep(0.15, step=step, action="xm6_diag_wait")
+            xm6_res = {
+                "state": xm6_st,
+                "mask": hex(xm6_mk),
+                "passed": (xm6_st == 2 and xm6_mk == 0x0F),
+            }
+        views_verified["VIEW_FILMSIM"] = {
+            "mode": "rpc",
+            "fs_crc_ok": fs_roundtrip_ok,
+            "xm6_selftest": xm6_res,
+            "ok": bool(fs_roundtrip_ok and xm6_res["passed"]),
+        }
+
+        # 4. VIEW_LUT: toggle live_on via HIL_CFG_APPLY_LUT and verify CRC
+        lut0 = dict(st_live["layer4_ext_cfg"].get("lut") or {})
+        lut_live1 = 0 if int(lut0.get("live_on", 0)) else 1
+        self.ext_cfg_apply(
+            HIL_CFG_APPLY_LUT,
+            bytes([int(lut0.get("master_on", 0)), int(lut0.get("preview_on", 0)), int(lut0.get("still_on", 0)), lut_live1]),
+        )
+        self._sleep(0.08, step=step, action="rpc_lut_apply")
+        st_lut = inspect_ext_menu_full(self.rm)
+        lut_crc_ok = bool((st_lut["layer4_ext_cfg"].get("crc_checks") or {}).get("lut_cfg", {}).get("valid"))
+        views_verified["VIEW_LUT"] = {
+            "mode": "rpc",
+            "live_on_after": int((st_lut["layer4_ext_cfg"].get("lut") or {}).get("live_on", -1)),
+            "lut_crc_ok": lut_crc_ok,
+            "ok": bool(lut_crc_ok),
+        }
+
+        # 5. VIEW_C64: toggle c64_limit (64 <-> 32) and verify hardware gate 0xA116D3400
+        c64_0 = int(decode_nf_ctrl(self.rm).get("c64_limit", 64))
+        c64_target = 32 if c64_0 == 64 else 64
+        self.ext_cfg_apply(HIL_CFG_APPLY_C64_LIM, bytes([c64_target]))
+        self._sleep(0.10, step=step, action="rpc_c64_apply")
+        c64_ctrl = int(decode_nf_ctrl(self.rm).get("c64_limit", 0))
+        c64_hw = int(self.rm.u32(ADDR_SLOTS_LIMIT_VA))
+        views_verified["VIEW_C64"] = {
+            "mode": "rpc",
+            "before": c64_0,
+            "target": c64_target,
+            "ctrl_after": c64_ctrl,
+            "hw_gate_after": c64_hw,
+            "ok": (c64_ctrl == c64_target and c64_hw == c64_target),
+        }
+
+        # 6. VIEW_SQ: toggle mute_on via HIL_CFG_APPLY_SQ_MODE and verify Z8SqRuntimeState
+        sq0 = dict(st_lut["layer4_ext_cfg"].get("sq") or {})
+        sq_mute0 = int(sq0.get("mute_on", 0))
+        sq_mute1 = 0 if sq_mute0 else 1
+        self.ext_cfg_apply(HIL_CFG_APPLY_SQ_MODE, bytes([int(sq0.get("mode", 0)), sq_mute1]))
+        self._sleep(0.08, step=step, action="rpc_sq_apply")
+        st_sq = inspect_ext_menu_full(self.rm)
+        sq_rt = decode_sq_state(self.rm)
+        sq_crc_ok = bool((st_sq["layer4_ext_cfg"].get("crc_checks") or {}).get("sq_cfg", {}).get("valid"))
+        views_verified["VIEW_SQ"] = {
+            "mode": "rpc",
+            "mute_before": sq_mute0,
+            "mute_target": sq_mute1,
+            "rt_mute_after": int(sq_rt.get("mute_on", -1)),
+            "sq_crc_ok": sq_crc_ok,
+            "ok": (sq_crc_ok and int(sq_rt.get("mute_on", -1)) == sq_mute1),
+        }
+
+        # 7. VIEW_DIAG: preferred_drive round-trip + RESET_ALL (1<<7) firmware safety guard check
+        drv0 = int(decode_nf_ctrl(self.rm).get("preferred_drive", 0))
+        drv_target = 1 if drv0 == 0 else 0
+        self.ext_cfg_apply(HIL_CFG_APPLY_PREF_DRV, bytes([drv_target]))
+        self._sleep(0.08, step=step, action="rpc_pref_drv_apply")
+        drv_after = int(decode_nf_ctrl(self.rm).get("preferred_drive", -1))
+        reset_blocked = False
+        try:
+            self.ext_cfg_apply(HIL_CFG_REQ_ACTION, struct.pack("<I", 1 << 7))
+        except BackendError:
+            reset_blocked = True
+        st_diag = inspect_ext_menu_full(self.rm)
+        all_crc_after = bool(st_diag["layer4_ext_cfg"].get("all_crc_valid"))
+        reset_guard_ok = bool(reset_blocked and all_crc_after)
+        views_verified["VIEW_DIAG"] = {
+            "mode": "rpc",
+            "pref_drive_before": drv0,
+            "pref_drive_after": drv_after,
+            "reset_all_guard_rejected": reset_blocked,
+            "all_crc_valid": all_crc_after,
+            "ok": (drv_after == drv_target and reset_guard_ok),
+        }
+
+        all_views_ok = all(bool(v.get("ok")) for v in views_verified.values())
+        return {
+            "mode": "auto-hil-rpc",
+            "rpc_fallback_ok": all_views_ok,
+            "views_verified": views_verified,
+            "portrait_inline_toggle": portrait_res,
+            "xm6_selftest": xm6_res,
+            "reset_arm_cancel_verified": reset_guard_ok,
+        }
+
     def walk_all_ext_subviews(self, *, step: str = "12_ext_menu_walk", run_xm6_selftest: bool = True) -> dict[str, Any]:
         """Zero-button full traversal of all 7 views / 52 rows inside Page 0x05D5 with safe rollback."""
         self._require()
@@ -907,12 +1099,22 @@ class HilController:
         results: dict[str, Any] = {
             "mode": "auto-hil",
             "navigation": nav,
+            "rpc_fallback_ok": False,
             "views_verified": {},
             "xm6_selftest": None,
             "reset_arm_cancel_verified": False,
             "restored": None,
         }
         if not nav.get("ok"):
+            if nav.get("spi_idle"):
+                try:
+                    rpc_res = self.run_rpc_7view_sweep(step=step, run_xm6_selftest=run_xm6_selftest)
+                    results.update(rpc_res)
+                finally:
+                    self.disarm_key_inject(step=step)
+                    results["restored"] = self.restore_ext_cfg_snapshot(backup)
+            else:
+                self.disarm_key_inject(step=step)
             return results
 
         try:
@@ -984,6 +1186,7 @@ class HilController:
             # Exit Page 0x05D5 back to shooting view via MENU
             self.key_inject("menu", settle_s=0.35, step=step)
         finally:
+            self.disarm_key_inject(step=step)
             results["restored"] = self.restore_ext_cfg_snapshot(backup)
         return results
 

@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ptp_client import BackendError, PtpError  # noqa: E402
 from ptp_contract import validate_transfer  # noqa: E402
 from z8_blackbox import (  # noqa: E402
     ADDR_MENU_STACK,
@@ -31,9 +32,20 @@ from z8_blackbox import (  # noqa: E402
     sample_readonly_fast,
 )
 from z8_ext_menu import (  # noqa: E402
+    ADDR_PORTRAIT_GATE_VA,
+    ADDR_SLOTS_LIMIT_VA,
     ADDR_TEXT_RECORD_TABLE,
     EXT_CFG_HEAD_BYTES,
     EXT_MENU_SCHEMA,
+    HIL_CFG_APPLY_C64_LIM,
+    HIL_CFG_APPLY_FILMSIM,
+    HIL_CFG_APPLY_LIVE,
+    HIL_CFG_APPLY_LUT,
+    HIL_CFG_APPLY_PORTRAIT,
+    HIL_CFG_APPLY_PREF_DRV,
+    HIL_CFG_APPLY_SQ_MODE,
+    HIL_CFG_REQ_ACTION,
+    HilController,
     MAGIC_EXT_CFG,
     MAGIC_EXT_UI,
     MAGIC_FLP1,
@@ -46,6 +58,7 @@ from z8_ext_menu import (  # noqa: E402
     MAGIC_ZSQ1,
     OFF_FS_CFG,
     OFF_LP_GEN,
+    OFF_LP_PB_KEY,
     OFF_LP_REQ,
     OFF_LUT_CFG,
     OFF_PT_CFG,
@@ -54,6 +67,7 @@ from z8_ext_menu import (  # noqa: E402
     OFF_SC_SEL,
     OFF_SQ_CFG,
     TEXT_SLOT_BASE,
+    Z8_NF_ACT_XM6_DIAG,
     crc32_ieee,
     decode_ext_ui_ctx,
     match_live_widgets_to_schema,
@@ -63,6 +77,9 @@ from z8_ext_menu import (  # noqa: E402
     validate_flp1_cfg_crc32,
 )
 from z8_livedebug import (  # noqa: E402
+    ADDR_NF_CTRL,
+    ADDR_SQ_STATE,
+    MAGIC_CTRL,
     V71R7_DRAM_FLIGHT_HEAD_VA,
     V71R7_DRAM_FLIGHT_PRIV_VA,
     V71R7_DRAM_FLIGHT_RING_VA,
@@ -124,7 +141,7 @@ def _build_hfd1_packet(
     )
     struct.pack_into("<QQIIBBBBI", buf, 64, cpu0_tcb, cpu0_entry, 1, 0, 1, 30, 0, 0, 0)
     if panic_elr:
-        struct.pack_into("<II7Q", buf, 160, HIL_PANIC_MAGIC, 0x00010005, 0x96000004, panic_elr, 0xDEAD, 0x3C5, 0xA100, 0x4020, cntpct)
+        struct.pack_into("<II7Q", buf, 160, HIL_PANIC_MAGIC, 0x00010004, 0x96000004, panic_elr, 0xDEAD, 0x3C5, 0xA100, 0x4020, cntpct)
     if hb0_busy_age_ms is not None:
         prog_tick = cntpct - int(hb0_busy_age_ms * (cntfrq / 1000.0))
         enter_tick = (1 << 63) | prog_tick
@@ -422,6 +439,109 @@ class TestExtMenu4LayerAndCrc32(unittest.TestCase):
         flp[24] ^= 1
         self.assertFalse(validate_flp1_cfg_crc32(bytes(flp))["valid"])
 
+    def test_hil_key_inject_16b_and_spi_idle_rpc_7view_sweep(self) -> None:
+        rm = _FakeDramReader()
+        ext_cfg_va = 0xA10D35280
+        ext_ui_va = 0xA10D56EB0
+
+        # Seed valid Z8NfControlState @ ADDR_NF_CTRL
+        ctrl_buf = bytearray(112)
+        struct.pack_into("<I", ctrl_buf, 0x00, MAGIC_CTRL)
+        struct.pack_into("<I", ctrl_buf, 0x04, 2)       # boot_phase=ACTIVE
+        struct.pack_into("<I", ctrl_buf, 0x10, 0x3F)    # enabled_mask
+        struct.pack_into("<I", ctrl_buf, 0x14, 1)       # drive A
+        struct.pack_into("<I", ctrl_buf, 0x18, 0)       # preferred_drive=0
+        struct.pack_into("<I", ctrl_buf, 0x1C, 64)      # c64_limit=64
+        struct.pack_into("<I", ctrl_buf, 0x30, 0)       # portrait_on=0
+        struct.pack_into("<Q", ctrl_buf, 0x50, ext_cfg_va)
+        struct.pack_into("<Q", ctrl_buf, 0x58, ext_ui_va)
+
+        # Seed valid ExtCfgCtx (7/7 CRC valid)
+        cfg_raw = bytearray(EXT_CFG_HEAD_BYTES)
+        struct.pack_into("<II", cfg_raw, 0, MAGIC_EXT_CFG, 1)
+        struct.pack_into("<5B", cfg_raw, OFF_LP_REQ, 0, 0, 9, 0, 0)
+        struct.pack_into("<Q", cfg_raw, OFF_LP_GEN, 1)
+        cfg_raw[OFF_FS_CFG : OFF_FS_CFG + 64] = _build_std_cfg_block(MAGIC_ZFS1, 64, 1, bytes([1, 3]))
+        cfg_raw[OFF_REC_TBL : OFF_REC_TBL + 776] = _build_std_cfg_block(MAGIC_ZFR1, 776, 1)
+        cfg_raw[OFF_LUT_CFG : OFF_LUT_CFG + 32] = _build_std_cfg_block(MAGIC_ZLT1, 32, 1, bytes([1, 1, 1, 0]))
+        cfg_raw[OFF_SC_DRV : OFF_SC_DRV + 32] = _build_std_cfg_block(MAGIC_ZSC1, 32, 1, bytes([0]))
+        cfg_raw[OFF_SC_SEL : OFF_SC_SEL + 64] = _build_std_cfg_block(MAGIC_ZSL1, 64, 1, bytes([0]))
+        cfg_raw[OFF_PT_CFG : OFF_PT_CFG + 32] = _build_std_cfg_block(MAGIC_ZPT1, 32, 1, bytes([0]))
+        cfg_raw[OFF_SQ_CFG : OFF_SQ_CFG + 32] = _build_std_cfg_block(MAGIC_ZSQ1, 32, 1, bytes([1, 0, 0]))
+
+        # Seed Z8SqRuntimeState @ ADDR_SQ_STATE (magic = 'ZSQ1')
+        sq_rt = bytearray(208)
+        struct.pack_into("<I", sq_rt, 0, MAGIC_ZSQ1)
+
+        def _sync_mem() -> None:
+            rm.put(ADDR_NF_CTRL, bytes(ctrl_buf))
+            rm.put(ext_cfg_va, bytes(cfg_raw))
+            rm.put(ADDR_SQ_STATE, bytes(sq_rt))
+            rm.put(ADDR_SLOTS_LIMIT_VA, struct.pack("<I", struct.unpack_from("<I", ctrl_buf, 0x1C)[0]))
+            rm.put(ADDR_PORTRAIT_GATE_VA, struct.pack("<I", struct.unpack_from("<I", ctrl_buf, 0x30)[0]))
+
+        _sync_mem()
+        key_reqs: list[bytes] = []
+
+        class _FakeHilClient:
+            capabilities = 0x0343
+
+            def query(self, op: int, payload: bytes) -> bytes:
+                subop = struct.unpack_from("<I", payload, 0)[0]
+                if subop == 2:  # HIL_SUBOP_KEY_INJECT: MUST be 16 B (<IBBbbII), SPI stays idle (cnt=0)
+                    key_reqs.append(payload)
+                    return struct.pack("<4I", 0x314C4948, len(key_reqs), 75, 0)
+                if subop == 3:  # HIL_SUBOP_EXT_CFG_OP
+                    cmd = struct.unpack_from("<I", payload, 4)[0]
+                    p = payload[8:]
+                    if cmd == HIL_CFG_APPLY_PORTRAIT:
+                        v = 1 if p[0] else 0
+                        struct.pack_into("<I", ctrl_buf, 0x30, v)
+                        cfg_raw[OFF_PT_CFG : OFF_PT_CFG + 32] = _build_std_cfg_block(MAGIC_ZPT1, 32, 2, bytes([v]))
+                    elif cmd == HIL_CFG_APPLY_LIVE:
+                        cfg_raw[OFF_LP_REQ] = p[0]
+                        cfg_raw[OFF_LP_REQ + 1] = p[1]
+                        cfg_raw[OFF_LP_PB_KEY] = 9 if p[2] else 0
+                    elif cmd == HIL_CFG_APPLY_FILMSIM:
+                        cfg_raw[OFF_FS_CFG : OFF_FS_CFG + 64] = _build_std_cfg_block(MAGIC_ZFS1, 64, 2, p[16:64])
+                    elif cmd == HIL_CFG_APPLY_LUT:
+                        cfg_raw[OFF_LUT_CFG : OFF_LUT_CFG + 32] = _build_std_cfg_block(MAGIC_ZLT1, 32, 2, p[:4])
+                    elif cmd == HIL_CFG_APPLY_C64_LIM:
+                        struct.pack_into("<I", ctrl_buf, 0x1C, p[0])
+                    elif cmd == HIL_CFG_APPLY_SQ_MODE:
+                        struct.pack_into("<II", sq_rt, 0x04, p[0], p[1])
+                        cfg_raw[OFF_SQ_CFG : OFF_SQ_CFG + 32] = _build_std_cfg_block(MAGIC_ZSQ1, 32, 2, bytes([1, p[0], p[1]]))
+                    elif cmd == HIL_CFG_APPLY_PREF_DRV:
+                        struct.pack_into("<I", ctrl_buf, 0x18, p[0])
+                    elif cmd == HIL_CFG_REQ_ACTION:
+                        act = struct.unpack_from("<I", p, 0)[0]
+                        if act & (1 << 7):
+                            raise BackendError(1)
+                        if act == Z8_NF_ACT_XM6_DIAG:
+                            struct.pack_into("<II", ctrl_buf, 0x40, 2, 0x0F)
+                    _sync_mem()
+                    return struct.pack("<4I", 0x314C4948, cmd, 0, 10)
+                raise AssertionError(f"Unexpected subop {subop}")
+
+        hil = HilController(_FakeHilClient(), rm)
+        hil._sleep = lambda *a, **kw: None  # instant offline test
+        res = hil.walk_all_ext_subviews(run_xm6_selftest=True)
+
+        self.assertTrue(len(key_reqs) >= 2)
+        self.assertTrue(all(len(r) == 16 for r in key_reqs))
+        self.assertEqual(key_reqs[-1][4], 0xFF)  # clean disarm on exit
+        self.assertTrue(res["navigation"].get("spi_idle"))
+        self.assertEqual(res["mode"], "auto-hil-rpc")
+        self.assertTrue(res["rpc_fallback_ok"])
+        self.assertEqual(len(res["views_verified"]), len(EXT_MENU_SCHEMA))
+        self.assertTrue(res["portrait_inline_toggle"]["ok"])
+        self.assertTrue(res["xm6_selftest"]["passed"])
+        self.assertTrue(res["reset_arm_cancel_verified"])
+        # Confirm finally: restored original ExtCfg values
+        self.assertEqual(struct.unpack_from("<I", ctrl_buf, 0x1C)[0], 64)
+        self.assertEqual(struct.unpack_from("<I", ctrl_buf, 0x18)[0], 0)
+        self.assertEqual(cfg_raw[OFF_LP_PB_KEY], 9)
+
 
 class TestBlackboxAntiPowerOff(unittest.TestCase):
     def test_hfd1_pagination_zero_drop_and_300ms_emergency_and_crash_autopsy(self) -> None:
@@ -523,6 +643,59 @@ class TestBlackboxAntiPowerOff(unittest.TestCase):
                     bb.sample(step_name="watch", action_detail="stream")
                 self.assertTrue(ctx.exception.autopsy_md.is_file())
                 self.assertIn("handshake required", ctx.exception.autopsy_md.read_text(encoding="utf-8"))
+            finally:
+                bb.close()
+
+    def test_submit_0x2019_pending_job_recovery_without_false_disconnect(self) -> None:
+        """Verify SUBMIT 0x2019 leaving client.pending != None recovers cleanly without false crash autopsy."""
+        class _FakeTp:
+            def read(self, op: int, params: tuple[int, ...], max_bytes: int) -> bytes:
+                if op == 0x1001 and max_bytes >= 655:
+                    return b"\x00" * 655
+                raise AssertionError(f"unexpected tp.read op={hex(op)} max={max_bytes}")
+
+        class _BusyOnceClient:
+            capabilities = 0x0143 | NF_PTP_HIL_CAP_BIT
+            session = 42
+            pending: Any = None
+            transport = _FakeTp()
+            calls = 0
+            hellos = 0
+
+            def fetch(self, timeout: float = 8.0) -> bytes:
+                raise PtpError(0x2019)
+
+            def cancel(self) -> None:
+                raise PtpError(0x2019)
+
+            def release(self) -> None:
+                raise PtpError(0x2019)
+
+            def hello(self) -> dict[str, Any]:
+                if self.pending is not None:
+                    raise RuntimeError("pending job must be resolved before a new handshake")
+                self.hellos += 1
+                self.session = 43
+                return {"session": self.session}
+
+            def query(self, op: int, req: bytes) -> bytes:
+                self.calls += 1
+                if self.pending is not None:
+                    raise RuntimeError("handshake required or job already pending")
+                if self.calls == 1:
+                    self.pending = (1, op, req)  # mirrors ptp_client.py submit() before write() raises 0x2019!
+                    raise PtpError(0x2019)
+                return _build_hfd1_packet(more_pending=0, flight_head=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            cli = _BusyOnceClient()
+            bb = BlackboxRecorder(cli, _FakeDramReader(), Path(td))
+            try:
+                frame = bb.sample(step_name="07_still", action_detail="card_write_busy")
+                self.assertEqual(frame["flight_head"], 2)
+                self.assertIsNone(cli.pending)
+                self.assertEqual(cli.hellos, 1)
+                self.assertEqual(cli.calls, 2)
             finally:
                 bb.close()
 
@@ -812,13 +985,15 @@ int main(void) {
     const uint8_t *p2 = hil_apply_key_inject(orig_mcu);
     assert(p2 == orig_mcu);
 
-    /* 2. Test hil_latch_exception + HIL_SUBOP_FAST_DIAG */
+    /* 2. Test hil_latch_exception (FIQ vec=1 ignored; EL1h Sync vec=4 latched) + HIL_SUBOP_FAST_DIAG */
     uint8_t fake_frame[0x110];
     memset(fake_frame, 0, sizeof(fake_frame));
     uint64_t lr = 0x401B1234ULL, sp = 0xA0501200ULL;
     memcpy(fake_frame + 0xF0u, &lr, 8);
     memcpy(fake_frame + 0xF8u, &sp, 8);
-    hil_latch_exception(5u, fake_frame);
+    hil_latch_exception(1u, fake_frame);
+    assert(g_state.panic.magic == 0u);
+    hil_latch_exception(4u, fake_frame);
 
     uint8_t din[20];
     memset(din, 0, sizeof(din));

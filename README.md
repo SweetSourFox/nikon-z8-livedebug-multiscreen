@@ -12,6 +12,7 @@
 > - The **`main`** branch remains **100% strictly read-only** (`z8_livedebug.py` only, never mutating camera state).
 > - This **`feat/automated-build-test`** branch adds opt-in **Hardware-in-the-Loop (HIL) automated build testing**, **transactional SAPP auto-flashing** (`z8_sapp_bridge.py`), **reversible PTP remote camera control** (`z8_ptp_control.py`), **4-layer `Z8 Extensions (Page 0x05D5)` 7-view / 52+ row submenu verification** (`z8_ext_menu.py`), **25 Hz anti-sudden-power-off blackbox flight recording & crash autopsy** (`z8_blackbox.py`), clean-room **Mode 2 HIL C responder source** (`hil_firmware/hil_ptp_ext.h/.c`), and an **AI Agent onboarding contract** (`AGENTS.md` + `skills/z8-hil-autotest/SKILL.md`).
 > - **3 Permanent Safety Floors** remain enforced even in active HIL mode: (1) SAPP blocks all raw NOR/NAND/memory writes and refuses `dev_extract == true`; (2) `FormatStore (0x100F)` is permanently blocked and `DeleteObject (0x100B)` physically refuses to delete pre-existing user card handles; (3) `CameraStateGuard` restores every modified camera property in LIFO order inside `finally:`.
+> - **Hardware Note (USB-C MTP Playback Lock)**: While USB-C is connected to Windows in `MTP/PTP` mode, Windows WPD holds an active MTP session and Nikon Z8 stock firmware disables the physical `▶️` Playback button (`MENU` and LiveView remain active); unplugging Type-C immediately restores physical Playback. `z8_autotest.py` also unconditionally releases `EndLiveView (0x9202)` in `finally:`.
 
 ---
 

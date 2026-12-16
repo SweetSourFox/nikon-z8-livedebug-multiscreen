@@ -546,6 +546,8 @@ const uint8_t *hil_apply_key_inject(const uint8_t *orig_raw) {
 }
 
 void hil_latch_exception(uint64_t vec_id, const uint8_t *frame_ptr) {
+    /* Ignore normal IRQ (1) and FIQ (2) vectors; only latch Synchronous (0) & SError (3) faults. */
+    if (((vec_id & 3u) == 1u) || ((vec_id & 3u) == 2u)) return;
     HilRuntimeState *hs = hil_state_ptr();
     if (!hs) return;
     __atomic_store_n(&hs->exc_latch_count,

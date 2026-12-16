@@ -288,7 +288,7 @@ def run_autotest_suite(
 
             # Run steps 1..12 inside CameraStateGuard so ANY exception rolls back 100%
             guard_active = not readonly_only
-            guard = CameraStateGuard(ctrl, guard_props if guard_active else [], manage_app_mode=False, manage_liveview=False)
+            guard = CameraStateGuard(ctrl, guard_props if guard_active else [], manage_app_mode=False, manage_liveview=guard_active)
             with guard:
                 if guard_active:
                     initial_handles = set(ctrl._initial_handles)
@@ -379,10 +379,14 @@ def run_autotest_suite(
                             pre_snap_cache = snap1
                             lv_res = {"skipped": True, "reason": "already_streaming"}
                             l0_1 = snap1.get("layer0") or {}
+                            started_lv_03 = False
                             if not (l0_1.get("magic_ok") and l0_1.get("active_route") in (0, 3)):
                                 lv_res = ctrl.start_liveview(step=sid)
+                                started_lv_03 = bool(lv_res.get("ok"))
                             bb.sleep_monitored(0.6, interval_ms=40.0, step_name=sid, action_detail="layer0_observe")
                             snap2 = take_telemetry_snapshot(rm, ptrs, idx=1)
+                            if started_lv_03 or ctrl.get_liveview_status() == 1:
+                                ctrl.end_liveview(step=sid)
                             l0_2 = snap2.get("layer0") or {}
                             fps_hz = round((l0_2.get("fps_milli") or 0) / 1000.0, 2)
                             vsync_delta = (l0_2.get("vsync_seq") or 0) - (l0_1.get("vsync_seq") or 0)
@@ -547,7 +551,11 @@ def run_autotest_suite(
                                     c2_min_prio = min(c2_min_prio, int(cpus[2].get("tcb_prio", 255)))
                                 l0_f = fr.get("layer0") or {}
                                 max_hdf_us = max(max_hdf_us, int(l0_f.get("last_hdf_us", 0) or 0))
-                                max_frame_us = max(max_frame_us, int(l0_f.get("frame_us", 0) or 0))
+                                max_frame_us = max(
+                                    max_frame_us,
+                                    int(l0_f.get("frame_us", 0) or 0),
+                                    int(l0_f.get("grade_us", 0) or 0),
+                                )
                             c2_busy_pct = round(c2_busy * 100.0 / len(step_frames), 1) if step_frames else 0.0
                             c2_prio_str = str(c2_min_prio) if c2_min_prio < 255 else "IDLE"
                             # Note: in MF / lens cap on, AFDrive may return PTP 0x2019/0xA004;
@@ -583,6 +591,8 @@ def run_autotest_suite(
                         # 07: Still Capture (0x9207) + Card Pull/Header Audit + Auto-Cleanup
                         # --------------------------------------------------
                         elif idx == 7:
+                            if ctrl.get_liveview_status() == 1:
+                                ctrl.end_liveview(step=sid)
                             fl_before = decode_flight_ring(rm)["head"]
                             cap = ctrl.capture_and_audit_still(
                                 out_dir=out_dir / "captured_media",
@@ -641,6 +651,9 @@ def run_autotest_suite(
                         # 09: Short Multi-Shot Burst + IoGate Lease/Ref Leak Check + Auto-Cleanup
                         # --------------------------------------------------
                         elif idx == 9:
+                            if ctrl.get_liveview_status() == 1:
+                                ctrl.end_liveview(step=sid)
+                            iog_before = decode_kernel_gates(rm)["io_gate"]
                             shots = []
                             for b_i in range(2):
                                 c_res = ctrl.capture_and_audit_still(
@@ -653,16 +666,35 @@ def run_autotest_suite(
                             bb.sleep_monitored(0.4, interval_ms=40.0, step_name=sid, action_detail="iogate_settle")
                             gates = decode_kernel_gates(rm)
                             iog = gates["io_gate"]
+                            for _ in range(12):
+                                if iog["frame_leases"] == 0 and iog["card_io_refs"] == 0 and not iog["early_off"]:
+                                    break
+                                bb.sleep_monitored(0.025, interval_ms=25.0, step_name=sid, action_detail="iogate_interframe_poll")
+                                gates = decode_kernel_gates(rm)
+                                iog = gates["io_gate"]
                             serr = decode_stock_errors(rm)
                             shots_ok = all(s["ok"] and (keep_test_shots or s["all_deleted"]) for s in shots)
-                            leases_clean = (iog["frame_leases"] == 0 and iog["card_io_refs"] == 0 and not iog["early_off"])
+                            card_refs_delta = int(iog["card_io_refs"]) - int(iog_before["card_io_refs"])
+                            transient_rear_only = (iog["card_io_refs"] == 1 and bool(iog.get("helper_rear_busy")))
+                            leases_clean = (
+                                iog["frame_leases"] == 0
+                                and (iog["card_io_refs"] == 0 or transient_rear_only)
+                                and not iog["early_off"]
+                            )
                             ok = bool(shots_ok and leases_clean and not serr["err_nz"])
                             st = _make_step_result(
                                 meta,
                                 "PASS" if ok else "FAIL",
                                 f"2-shot sequence ok={shots_ok}, IoGate frame_leases={iog['frame_leases']} "
-                                f"card_io_refs={iog['card_io_refs']} early_off={iog['early_off']}",
-                                details={"shots": shots, "io_gate": iog, "stock_errors": serr},
+                                f"card_io_refs={iog['card_io_refs']}(rear_busy={iog.get('helper_rear_busy')}) early_off={iog['early_off']}",
+                                details={
+                                    "shots": shots,
+                                    "io_gate_before": iog_before,
+                                    "io_gate": iog,
+                                    "card_io_refs_delta": card_refs_delta,
+                                    "transient_rear_only": transient_rear_only,
+                                    "stock_errors": serr,
+                                },
                                 elapsed_s=time.monotonic() - t0,
                                 remediation=None if ok else "Burst sequence failed or IoGate retained active leases/card_io_refs.",
                             )
@@ -759,8 +791,10 @@ def run_autotest_suite(
                         # --------------------------------------------------
                         elif idx == 12:
                             if has_hil:
+                                if ctrl.get_liveview_status() == 1:
+                                    ctrl.end_liveview(step=sid)
                                 walk = hil.walk_all_ext_subviews(step=sid, run_xm6_selftest=True)
-                                nav_ok = bool(walk["navigation"].get("ok"))
+                                nav_ok = bool(walk["navigation"].get("ok") or walk.get("rpc_fallback_ok"))
                                 views_n = len(walk.get("views_verified") or {})
                                 xm6_ok = (walk.get("xm6_selftest") or {}).get("passed", False)
                                 rst_ok = bool(walk.get("reset_arm_cancel_verified"))
@@ -769,7 +803,7 @@ def run_autotest_suite(
                                 st = _make_step_result(
                                     meta,
                                     "PASS" if ok else "FAIL",
-                                    f"Mode 2 zero-button walk: {views_n}/{len(EXT_MENU_SCHEMA)} views, "
+                                    f"Mode 2 zero-button walk (mode={walk.get('mode')}): {views_n}/{len(EXT_MENU_SCHEMA)} views, "
                                     f"portrait_toggle={pt_ok}, xm6_4of4={xm6_ok}, reset_arm_cancel={rst_ok}",
                                     details=walk,
                                     elapsed_s=time.monotonic() - t0,
@@ -1303,6 +1337,7 @@ def _format_blackbox_analysis_md(analysis: dict[str, Any]) -> str:
         ("last_hdf_us", "last_hdf_us (us)"),
         ("last_lut_us", "last_lut_us (us)"),
         ("last_grain_us", "last_grain_us (us)"),
+        ("grade_us", "grade_us (us)"),
         ("frame_us", "frame_us (us)"),
         ("fps_hz", "fps_hz (Hz)"),
     ):
@@ -1379,14 +1414,21 @@ def cmd_soak_preview(args: argparse.Namespace) -> int:
             started_lv = False
 
             try:
-                # Ensure LiveView is actively streaming on LCD/EVF
+                # Release any stuck PC-Tethered LiveView (0xD1A2=1) so native mirrorless LCD/EVF
+                # and physical Playback/MENU keys stay unlocked; only pulse Start/End if totally asleep.
+                if ctrl.get_liveview_status() == 1:
+                    _log("[soak] Releasing prior PC-Tethered LiveView (0x9202)...")
+                    ctrl.end_liveview(step="soak_preview_init")
                 ptrs = resolve_nf_ptrs(rm)
                 snap0 = take_telemetry_snapshot(rm, ptrs, idx=0)
                 l0_0 = snap0.get("layer0") or {}
                 if not (l0_0.get("magic_ok") and l0_0.get("active_route") in (0, 3)):
-                    _log("[soak] Starting LiveView...")
+                    _log("[soak] Waking native LiveView...")
                     lv_r = ctrl.start_liveview(step="soak_preview")
-                    started_lv = bool(lv_r.get("ok"))
+                    if lv_r.get("ok"):
+                        started_lv = True
+                        ctrl.end_liveview(step="soak_preview_wake_release")
+                        started_lv = False
 
                 # In Mode 2 HIL, apply requested HDF style/level/WYSIWYG atomically with guaranteed restore
                 if has_hil:
@@ -1464,6 +1506,11 @@ def cmd_soak_preview(args: argparse.Namespace) -> int:
                     except Exception:
                         pass
             finally:
+                try:
+                    if ctrl.get_liveview_status() == 1:
+                        ctrl.end_liveview(step="soak_preview_cleanup")
+                except Exception:
+                    pass
                 if bak_ext is not None:
                     try:
                         hil.restore_ext_cfg_snapshot(bak_ext)

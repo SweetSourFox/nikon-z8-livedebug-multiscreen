@@ -12,6 +12,7 @@
 > - **`main` 主分支**保持 **100% 纯只读**不动（仅包含只读遥测与抓屏工具 `z8_livedebug.py`）。
 > - **`feat/automated-build-test` 分支**新增**硬件在环（HIL）13 步自动构建测试与交互式勾选菜单**（`z8_autotest.py`）、**SAPP 自动事务刷机桥接**（`z8_sapp_bridge.py`）、**可逆 PTP 远程控机与自动清样**（`z8_ptp_control.py`）、**`Z8 扩展设置 (Page 0x05D5)` 四层无 OCR 精准定位与 7 视图 / 52+ 项测试引擎**（`z8_ext_menu.py`）、**25 Hz 防突然自动关机黑匣子与死因解剖器**（`z8_blackbox.py`）、净室开源 **Mode 2 HIL C 响应端源码**（`hil_firmware/hil_ptp_ext.h/.c`），以及 **AI Agent 极速上手契约**（`AGENTS.md` + `skills/z8-hil-autotest/SKILL.md`）。
 > - **3 条永久不可突破安全底线**：① SAPP 严禁裸写 NOR/NAND 且拒绝 `dev_extract == true`；② 永久熔断 `FormatStore (0x100F)`，`DeleteObject (0x100B)` 物理锁死仅允许删除本轮新建测试样张，绝不触碰卡内既有用户照片；③ `CameraStateGuard` 在 `finally:` 中严格逆序 100% 还原所有相机参数与扩展配置。
+> - **真机提示（USB-C MTP 回放锁）**：当尼康 Z8 以 `MTP/PTP` 模式通过 Type-C 连接 Windows 时，系统 WPD 驱动会持续占用 MTP 主机会话，此时原厂固件会暂时屏蔽机身实体 `▶️` 回放键（`MENU` 与取景拍摄不受影响），拔掉 Type-C 数据线即可立即恢复实体回放；同时 `z8_autotest.py` 已在 `finally:` 中强制发送 `EndLiveView (0x9202)` 释放联机取景锁。
 
 ---
 

@@ -53,6 +53,10 @@ Check the returned JSON fields:
    - **Always Restore Camera State**: Keep mutating steps inside `CameraStateGuard` (and `HilController.restore_ext_cfg_snapshot()` for Mode 2 `ExtCfgCtx` mutations) so `finally:` restores every property in LIFO order.
 4. **Keep Read-Only Self-Test Passing**:
    `python3 z8_livedebug.py selftest-ro < /dev/null` MUST remain 9/9 PASS at all times.
+5. **Nikon Z8 Stock USB-C MTP Playback Lock & LiveView Release**:
+   - On Nikon Z8 stock firmware (`C 3.11`), while USB-C is connected to Windows in `MTP/PTP` mode, Windows WPD (`WUDFHost.exe`) holds an active MTP host session during which Nikon's native UI disables the physical `▶️` Playback button (while `MENU` and LiveView Shooting remain usable); unplugging Type-C immediately restores physical `▶️` Playback.
+   - `z8_autotest.py` always closes `EndLiveView (0x9202)` in `finally:` and before still/burst captures (`0x9207`) so `LiveViewStatus (0xD1A2)` is never left stuck at `1` (`0x200F AccessDenied`).
+   - Mode 2 `HOOK_KEY_DECODE (0x41020884)` is STM32 SPI event-driven; on an untouched bench (`spi_idle=True`), `12_ext_menu_walk` automatically runs `auto-hil-rpc` to verify all 7 `ExtCfg` views, hardware gates, XM6 4/4 self-test, and `RESET_ALL` guard hands-free.
 
 ---
 

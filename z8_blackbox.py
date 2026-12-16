@@ -179,9 +179,12 @@ def decode_fast_diag_packet(raw: bytes) -> dict[str, Any]:
         })
 
     pmagic, pvec_cpu, pesr, pelr, pfar, pspsr, psp, plr, ptick = struct.unpack_from("<II7Q", raw, 160)
+    pvec_id = pvec_cpu & 0xFFFF
+    # Only AArch64 Synchronous (vec&3==0) and SError (vec&3==3) vectors are real faults;
+    # ignore benign IRQ/FIQ (vec&3 in (1, 2), e.g. boot CPU1 WFE wakeup FIQ vec_id=1).
     panic = {
-        "latched": (pmagic == HIL_PANIC_MAGIC),
-        "vec_id": pvec_cpu & 0xFFFF,
+        "latched": (pmagic == HIL_PANIC_MAGIC) and ((pvec_id & 3) in (0, 3)),
+        "vec_id": pvec_id,
         "cpu": (pvec_cpu >> 16) & 0xFFFF,
         "esr_el1": hex(pesr),
         "elr_el1": hex(pelr),
@@ -812,21 +815,82 @@ class BlackboxRecorder:
         raw = self.client.query(NF_PTP_OP_HIL_EXT, req)
         return decode_fast_diag_packet(raw)
 
+    def _recover_pending_fxp2(self) -> None:
+        if getattr(self.client, "pending", None) is None:
+            return
+        try:
+            self.client.fetch(timeout=0.3)
+            return
+        except Exception:
+            pass
+        for fn_name in ("cancel", "release"):
+            fn = getattr(self.client, fn_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        self.client.pending = None
+        if hasattr(self.client, "hello"):
+            try:
+                self.client.hello()
+            except Exception:
+                pass
+
+    def _sample_one_with_busy_retry(self) -> dict[str, Any]:
+        for attempt in range(15):
+            try:
+                if self.has_hil_ext:
+                    return self._query_hil_fast_diag()
+                frame, self._cached_lr_va = sample_readonly_fast(
+                    self.rm,
+                    since_flight_seq=self.since_flight_seq,
+                    since_stream_seq=self.since_stream_seq,
+                    cached_lr_va=self._cached_lr_va,
+                    cache=self._ro_cache,
+                )
+                return frame
+            except PtpError as exc:
+                if exc.code in (0x2019, 0x2002) and attempt < 14:
+                    time.sleep(0.15)
+                    self._recover_pending_fxp2()
+                    continue
+                raise
+            except (BackendError, RuntimeError, TimeoutError) as exc:
+                msg = str(exc).lower()
+                transient = (
+                    ("busy" in msg)
+                    or ("job already pending" in msg)
+                    or ("handshake" in msg)
+                    or ("result not ready" in msg)
+                )
+                if transient and attempt < 14:
+                    # Verify camera link via standard PTP GetDeviceInfo before retrying
+                    tp = getattr(self.client, "transport", None)
+                    if tp is None and getattr(self.client, "pending", None) is None and not hasattr(self.client, "hello"):
+                        raise
+                    if tp is not None:
+                        try:
+                            _ = tp.read(0x1001, (), 4096)
+                        except Exception:
+                            raise exc
+                    time.sleep(0.15)
+                    self._recover_pending_fxp2()
+                    if getattr(self.client, "session", 1) == 0 and hasattr(self.client, "hello"):
+                        try:
+                            self.client.hello()
+                        except Exception:
+                            pass
+                    continue
+                raise
+        raise RuntimeError("Blackbox sample retry exhausted")
+
     def sample(self, step_name: str = "", action_detail: str = "") -> dict[str, Any]:
         """Pull one atomic diagnostic frame (draining burst ring deltas) and fsync to disk."""
         last_frame: dict[str, Any] = {}
         try:
             for _ in range(16):
-                if self.has_hil_ext:
-                    frame = self._query_hil_fast_diag()
-                else:
-                    frame, self._cached_lr_va = sample_readonly_fast(
-                        self.rm,
-                        since_flight_seq=self.since_flight_seq,
-                        since_stream_seq=self.since_stream_seq,
-                        cached_lr_va=self._cached_lr_va,
-                        cache=self._ro_cache,
-                    )
+                frame = self._sample_one_with_busy_retry()
                 frame["step"] = step_name
                 frame["action"] = action_detail
 
@@ -867,10 +931,17 @@ class BlackboxRecorder:
                 if not frame.get("more_pending"):
                     break
         except (EOFError, OSError, TimeoutError, PtpError, BackendError, RuntimeError) as exc:
-            # For PtpError/BackendError/RuntimeError, verify whether camera link actually vanished
-            if isinstance(exc, (PtpError, BackendError, RuntimeError)):
+            # A valid PTP response code (e.g. 0x2019 DeviceBusy) proves the USB link & camera are alive.
+            if isinstance(exc, PtpError):
+                raise
+            # For BackendError/RuntimeError, verify whether camera link actually vanished via 0x1001 or u32 probe.
+            if isinstance(exc, (BackendError, RuntimeError)):
+                tp = getattr(self.client, "transport", None)
                 try:
-                    _ = self.rm.u32(ADDR_BUILD_ID)
+                    if tp is not None:
+                        _ = tp.read(0x1001, (), 4096)
+                    else:
+                        _ = self.rm.u32(ADDR_BUILD_ID)
                     raise
                 except Exception:
                     pass
@@ -1397,6 +1468,7 @@ def analyze_blackbox_recording(ndjson_path: Path, *, elf_path: Path | None = Non
     l0_hdf = [float((f.get("layer0") or {}).get("last_hdf_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("last_hdf_us") is not None]
     l0_lut = [float((f.get("layer0") or {}).get("last_lut_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("last_lut_us") is not None]
     l0_grn = [float((f.get("layer0") or {}).get("last_grain_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("last_grain_us") is not None]
+    l0_grd = [float((f.get("layer0") or {}).get("grade_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("grade_us") is not None]
     l0_fr = [float((f.get("layer0") or {}).get("frame_us", 0)) for f in focus_frames if (f.get("layer0") or {}).get("frame_us") is not None]
     l0_fps = [float((f.get("layer0") or {}).get("fps_milli", 0)) / 1000.0 for f in focus_frames if (f.get("layer0") or {}).get("fps_milli") is not None]
 
@@ -1404,7 +1476,11 @@ def analyze_blackbox_recording(ndjson_path: Path, *, elf_path: Path | None = Non
     cpu_active = _summarize_cpus(focus_frames, elf_syms)
 
     # Automated root-cause classification
-    any_panic = any((f.get("panic") or {}).get("latched") or f.get("fxcrash_present") for f in frames)
+    any_panic = any(
+        (((f.get("panic") or {}).get("latched") and ((int((f.get("panic") or {}).get("vec_id", 0)) & 3) in (0, 3)))
+         or f.get("fxcrash_present"))
+        for f in frames
+    )
     any_err_nz = any((f.get("stock_err") or {}).get("err_nz") for f in frames)
     any_wd_stall = any((f.get("watchdog") or {}).get("stalled_slots", 0) != 0 for f in frames)
     max_hb_age = max(
@@ -1412,7 +1488,7 @@ def analyze_blackbox_recording(ndjson_path: Path, *, elf_path: Path | None = Non
          if h.get("busy") and h.get("stage", 0) != 0 and h.get("age_ms") is not None),
         default=0.0,
     )
-    max_frame_us = max(l0_fr, default=0.0)
+    max_frame_us = max(max(l0_fr, default=0.0), max(l0_grd, default=0.0))
     cpu2_p39 = (cpu_active.get("CPU2") or {}).get("prio_le39_busy_pct", 0.0)
     cpu1_p39 = (cpu_active.get("CPU1") or {}).get("prio_le39_busy_pct", 0.0)
     top_c2 = ((cpu_active.get("CPU2") or {}).get("top_tasks") or [{}])[0]
@@ -1450,6 +1526,7 @@ def analyze_blackbox_recording(ndjson_path: Path, *, elf_path: Path | None = Non
             "last_hdf_us": _stats_summary(l0_hdf),
             "last_lut_us": _stats_summary(l0_lut),
             "last_grain_us": _stats_summary(l0_grn),
+            "grade_us": _stats_summary(l0_grd),
             "frame_us": _stats_summary(l0_fr),
             "fps_hz": _stats_summary(l0_fps),
         },

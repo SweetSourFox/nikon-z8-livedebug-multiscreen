@@ -196,30 +196,49 @@ try:
 except OSError:
     pass
 out = []
-base = r"SYSTEM\CurrentControlSet\Enum\USB\VID_1209&PID_0001"
+seen_ports = set()
+usb_root = r"SYSTEM\CurrentControlSet\Enum\USB"
 try:
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as rk:
-        i = 0
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, usb_root) as urk:
+        ui = 0
+        subkeys = []
         while True:
             try:
-                inst = winreg.EnumKey(rk, i)
-                i += 1
+                sk = winreg.EnumKey(urk, ui)
+                ui += 1
+                if sk.upper().startswith("VID_1209&PID_0001"):
+                    subkeys.append(sk)
             except OSError:
                 break
-            port = ""
-            friendly = ""
-            try:
-                with winreg.OpenKey(rk, inst + r"\Device Parameters") as dp:
-                    port, _ = winreg.QueryValueEx(dp, "PortName")
-            except OSError:
-                pass
-            try:
-                with winreg.OpenKey(rk, inst) as ik:
-                    friendly, _ = winreg.QueryValueEx(ik, "FriendlyName")
-            except OSError:
-                pass
-            if port and str(port).upper() in active:
-                out.append({"port": str(port), "instance": inst, "friendly_name": str(friendly), "active": True})
+    for sk in subkeys:
+        base = usb_root + "\\" + sk
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as rk:
+                i = 0
+                while True:
+                    try:
+                        inst = winreg.EnumKey(rk, i)
+                        i += 1
+                    except OSError:
+                        break
+                    port = ""
+                    friendly = ""
+                    try:
+                        with winreg.OpenKey(rk, inst + r"\Device Parameters") as dp:
+                            port, _ = winreg.QueryValueEx(dp, "PortName")
+                    except OSError:
+                        pass
+                    try:
+                        with winreg.OpenKey(rk, inst) as ik:
+                            friendly, _ = winreg.QueryValueEx(ik, "FriendlyName")
+                    except OSError:
+                        pass
+                    p_up = str(port).upper()
+                    if port and p_up in active and p_up not in seen_ports:
+                        seen_ports.add(p_up)
+                        out.append({"port": str(port), "instance": sk + "\\" + inst, "friendly_name": str(friendly), "active": True})
+        except OSError:
+            pass
 except OSError:
     pass
 print(json.dumps(out))
@@ -387,11 +406,16 @@ def extract_history_state(history_obj: dict[str, Any]) -> str:
 
 def _extract_hello_meta(hello_obj: dict[str, Any]) -> dict[str, Any]:
     """Extract normalized model, build, and dev_extract flag from SAPP hello JSON."""
-    model = str(hello_obj.get("model") or hello_obj.get("camera_model") or "").strip()
-    build = str(hello_obj.get("build") or hello_obj.get("firmware") or hello_obj.get("version") or "").strip()
-    dev_extract = hello_obj.get("dev_extract")
+    src = hello_obj.get("data") if isinstance(hello_obj.get("data"), dict) else hello_obj
+    model = str(src.get("model") or src.get("camera_model") or hello_obj.get("model") or "").strip()
+    build = str(src.get("build") or src.get("firmware") or src.get("version") or hello_obj.get("build") or "").strip()
+    dev_extract = src.get("dev_extract")
+    if dev_extract is None and "dev" in src:
+        dev_extract = bool(src.get("dev"))
     if dev_extract is None:
-        flags = hello_obj.get("flags") or hello_obj.get("capabilities") or {}
+        dev_extract = hello_obj.get("dev_extract")
+    if dev_extract is None:
+        flags = src.get("flags") or src.get("capabilities") or hello_obj.get("flags") or {}
         if isinstance(flags, dict) and "dev_extract" in flags:
             dev_extract = bool(flags["dev_extract"])
         elif isinstance(flags, list):
@@ -605,7 +629,7 @@ class SappBridge:
                     "reason": f"dry_run=True (archive currently {hist_state})",
                 })
             else:
-                rev_r = self.run_cmd("revert", tty=port, timeout_s=240.0, progress_cb=progress_cb)
+                rev_r = self.run_cmd("revert", tty=port, timeout_s=900.0, progress_cb=progress_cb)
                 rev_text = str(rev_r["stdout"].get("text") or "")
                 rev_res = str(rev_r["stdout"].get("result") or "OK").upper()
                 if rev_res != "OK":
@@ -626,7 +650,7 @@ class SappBridge:
             "check",
             [plugin_name, "--upload", "--in", in_arg],
             tty=port,
-            timeout_s=300.0,
+            timeout_s=900.0,
             progress_cb=progress_cb,
         )
         chk_out = chk_r["stdout"]
@@ -654,7 +678,7 @@ class SappBridge:
             "install",
             [staged_name],
             tty=port,
-            timeout_s=420.0,
+            timeout_s=1200.0,
             progress_cb=progress_cb,
         )
         inst_out = inst_r["stdout"]
