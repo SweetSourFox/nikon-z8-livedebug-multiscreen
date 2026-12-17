@@ -694,7 +694,8 @@ class TestBlackboxAntiPowerOff(unittest.TestCase):
                 frame = bb.sample(step_name="07_still", action_detail="card_write_busy")
                 self.assertEqual(frame["flight_head"], 2)
                 self.assertIsNone(cli.pending)
-                self.assertEqual(cli.hellos, 1)
+                self.assertEqual(cli.session, 42)  # existing valid session preserved without risky re-hello
+                self.assertEqual(cli.hellos, 0)
                 self.assertEqual(cli.calls, 2)
             finally:
                 bb.close()

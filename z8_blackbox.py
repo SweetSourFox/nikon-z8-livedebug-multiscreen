@@ -830,12 +830,13 @@ class BlackboxRecorder:
                     fn()
                 except Exception:
                     pass
+        prev_session = getattr(self.client, "session", 0)
         self.client.pending = None
-        if hasattr(self.client, "hello"):
+        if prev_session == 0 and hasattr(self.client, "hello"):
             try:
                 self.client.hello()
             except Exception:
-                pass
+                self.client.session = prev_session
 
     def _sample_one_with_busy_retry(self) -> dict[str, Any]:
         for attempt in range(15):
@@ -978,9 +979,16 @@ class BlackboxRecorder:
             reasons.append(f"LAYER0_QUARANTINED({l0['quarantined']})")
 
         smp = frame.get("smp") or {}
-        if smp.get("local_lock", 0) != 0:
+        smp_hb_stalled = any(
+            hb.get("slot") in (0, 1, 2, 3, 4, 5, 6)
+            and hb.get("stage", 0) != 0
+            and hb.get("age_ms") is not None
+            and float(hb["age_ms"]) >= 300.0
+            for hb in frame.get("heartbeats", [])
+        )
+        if smp.get("local_lock", 0) != 0 and smp_hb_stalled:
             self._smp_lock_streak += 1
-            if self._smp_lock_streak >= 2:
+            if self._smp_lock_streak >= 3:
                 reasons.append(f"SMP_LOCAL_LOCK_STUCK(streak={self._smp_lock_streak})")
         else:
             self._smp_lock_streak = 0

@@ -926,6 +926,17 @@ class HilController:
             "view": st["layer2_ext_ui"].get("view"),
         }
 
+    def _wait_ext_cfg_settled(self, *, timeout_s: float = 0.8, step: str = "12_ext_menu_walk") -> None:
+        """Wait for CPU2 worker to flush deferred ExtCfgCtx CRC-32 updates (needed when WYSIWYG=1)."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                if decode_nf_ctrl(self.rm).get("save_dirty_mask") == "0x0":
+                    return
+            except Exception:
+                return
+            self._sleep(0.05, step=step, action="wait_ext_cfg_crc")
+
     def run_rpc_7view_sweep(
         self,
         *,
@@ -943,7 +954,7 @@ class HilController:
         self._sleep(0.08, step=step, action="rpc_portrait_toggle")
         p_toggled = int(self.rm.u32(ADDR_PORTRAIT_GATE_VA))
         self.ext_cfg_apply(HIL_CFG_APPLY_PORTRAIT, bytes([1 if p_before else 0]))
-        self._sleep(0.08, step=step, action="rpc_portrait_restore")
+        self._wait_ext_cfg_settled(step=step)
         p_back = int(self.rm.u32(ADDR_PORTRAIT_GATE_VA))
         portrait_res = {
             "before": p_before,
@@ -1014,7 +1025,7 @@ class HilController:
             HIL_CFG_APPLY_LUT,
             bytes([int(lut0.get("master_on", 0)), int(lut0.get("preview_on", 0)), int(lut0.get("still_on", 0)), lut_live1]),
         )
-        self._sleep(0.08, step=step, action="rpc_lut_apply")
+        self._wait_ext_cfg_settled(step=step)
         st_lut = inspect_ext_menu_full(self.rm)
         lut_crc_ok = bool((st_lut["layer4_ext_cfg"].get("crc_checks") or {}).get("lut_cfg", {}).get("valid"))
         views_verified["VIEW_LUT"] = {
@@ -1045,7 +1056,7 @@ class HilController:
         sq_mute0 = int(sq0.get("mute_on", 0))
         sq_mute1 = 0 if sq_mute0 else 1
         self.ext_cfg_apply(HIL_CFG_APPLY_SQ_MODE, bytes([int(sq0.get("mode", 0)), sq_mute1]))
-        self._sleep(0.08, step=step, action="rpc_sq_apply")
+        self._wait_ext_cfg_settled(step=step)
         st_sq = inspect_ext_menu_full(self.rm)
         sq_rt = decode_sq_state(self.rm)
         sq_crc_ok = bool((st_sq["layer4_ext_cfg"].get("crc_checks") or {}).get("sq_cfg", {}).get("valid"))
